@@ -130,3 +130,62 @@ def test_v2_scoring_buckets_and_overheated_crowding_gate():
     assert classify_opportunity_level_v2(90, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=1.60) == "MODERATE"
     assert classify_opportunity_level_v2(78, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=1.75) == "MODERATE"
     assert classify_opportunity_level_v2(80, valuation_score=15, scoring_mode="PERCENTILE", crowding_ratio=0.9) == "WATCH"
+
+
+def test_high_risk_warning_and_dca_recommendation():
+    from src.metrics import assess_high_risk_warning, recommend_dca_action
+
+    # High valuation + overheated crowding => OVERHEATED_HIGH
+    risk1 = assess_high_risk_warning(
+        valuation_score=8.0,
+        dividend_yield_percentile=0.10,
+        ma200_deviation=0.14,
+        crowding_ratio=1.65,
+        total_score=16.0,
+    )
+    assert risk1 == "OVERHEATED_HIGH"
+    assert recommend_dca_action("NEUTRAL", risk_warning=risk1) == "暂停定投/评估止盈"
+
+    # Low valuation + high MA200 stretch + low total score without overheat => OVERVALUED_HIGH
+    risk2 = assess_high_risk_warning(
+        valuation_score=8.0,
+        dividend_yield_percentile=0.12,
+        ma200_deviation=0.12,
+        crowding_ratio=1.20,
+        total_score=18.0,
+    )
+    assert risk2 == "OVERVALUED_HIGH"
+    assert recommend_dca_action("NEUTRAL", risk_warning=risk2) == "暂停定投/注意回撤"
+
+    # Panic-crash high volume (price below MA200, good valuation) MUST NOT trigger take-profit warning
+    assert (
+        assess_high_risk_warning(
+            valuation_score=38.0,
+            dividend_yield_percentile=0.80,
+            ma200_deviation=-0.12,
+            crowding_ratio=1.80,
+            total_score=80.0,
+        )
+        is None
+    )
+
+    # Degraded/NONE mode never fires take-profit warning and reports degraded DCA action
+    assert (
+        assess_high_risk_warning(
+            scoring_mode="NONE",
+            valuation_score=0.0,
+            ma200_deviation=0.20,
+            crowding_ratio=2.0,
+            total_score=0.0,
+        )
+        is None
+    )
+    assert recommend_dca_action("MODERATE", scoring_mode="NONE") == "数据降级/暂不建议"
+    assert recommend_dca_action("NEUTRAL", technical_price_basis="unavailable") == "数据降级/暂不建议"
+
+    # Normal Smart DCA sizing hints
+    assert recommend_dca_action("NEUTRAL") == "0.5x/观望"
+    assert recommend_dca_action("WATCH") == "1x"
+    assert recommend_dca_action("MODERATE") == "1.5x"
+    assert recommend_dca_action("STRONG") == "2x"
+    assert recommend_dca_action("RARE") == "3x"

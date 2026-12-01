@@ -14,6 +14,7 @@ from telegram.error import BadRequest
 from .config import (
     CROWDING_LEVEL_LABELS,
     DATA_QUALITY_LABELS,
+    HIGH_RISK_WARNING_LABELS,
     OPPORTUNITY_LEVEL_LABELS,
     SCORING_MODE_LABELS,
 )
@@ -21,7 +22,8 @@ from .database import db_execute, delete_opportunity_rule, is_whitelisted, rule_
 from .user_tasks import task_manager
 from .opportunity import (
     OpportunitySnapshot, evaluate_opportunity, format_opportunity_chunks,
-    record_rule_evaluation, save_opportunity_snapshot,
+    record_rule_evaluation, save_opportunity_snapshot, snapshot_dca_action,
+    snapshot_risk_warning,
 )
 from .presets import resolve_pricing_asset_code
 
@@ -105,11 +107,15 @@ def summary(snapshot):
         if getattr(snapshot, 'crowding_ratio', None) is not None
         else ''
     )
+    risk = snapshot_risk_warning(snapshot)
+    risk_line = f'{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n' if risk in HIGH_RISK_WARNING_LABELS else ''
     text = (
         f'<b>{html.escape(snapshot.asset_name[:120])} ({snapshot.asset_code})</b>\n'
         f'{proxy_line}'
         f'规则 {snapshot.rule_id} · 估值基准：{html.escape(snapshot.benchmark_name[:120])} ({snapshot.benchmark_code})\n'
         f'评分：<b>{snapshot.total_score:.0f}/100</b> · {label(OPPORTUNITY_LEVEL_LABELS, snapshot.level)}\n'
+        f'参考定投：{html.escape(snapshot_dca_action(snapshot))}\n'
+        f'{risk_line}'
         f'{delta_line}'
         f'{score_breakdown_line}'
         f'{crowding_line}'

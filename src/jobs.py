@@ -25,6 +25,7 @@ from .config import (
     CROWDING_LEVEL_LABELS,
     DATA_QUALITY_LABELS,
     ENABLE_INTRADAY_MONITOR,
+    HIGH_RISK_WARNING_LABELS,
     OPPORTUNITY_LEVEL_LABELS,
     REQUEST_INTERVAL_SECONDS,
     SCORING_MODE_LABELS,
@@ -48,13 +49,17 @@ from .market import (
 from .metrics import level_icon, level_rank
 from .opportunity import (
     evaluate_opportunity,
+    format_briefing_overview,
     format_metric_lines,
     format_opportunity_alert,
     record_rule_alert,
     record_rule_evaluation,
     save_opportunity_snapshot,
     should_send_opportunity_alert,
+    snapshot_dca_action,
+    snapshot_risk_warning,
     snapshot_should_persist,
+    sort_briefing_rules,
 )
 from .presets import resolve_pricing_asset_code
 from .utils import split_message
@@ -359,17 +364,19 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
             rules_by_user[rule["user_id"]].append(rule)
     today = now.strftime("%Y年%m月%d日")
     for user_id, user_rules in rules_by_user.items():
+        ordered_rules = sort_briefing_rules(user_rules, snapshots)
         message = f"📰 <b>收盘前红利机会简报（{today}）</b>\n\n"
         if any(
             snapshots.get(rule["id"]) is not None
             and snapshots[rule["id"]].technical_price_basis == "unavailable"
-            for rule in user_rules
+            for rule in ordered_rules
         ):
             message += (
                 "⚠️ 一个或多个资产的技术数据已降级。\n"
                 "请使用 /opcheck 查看详情。\n\n"
             )
-        for rule in user_rules:
+        message += format_briefing_overview(ordered_rules, snapshots)
+        for rule in ordered_rules:
             snapshot = snapshots.get(rule["id"])
             if snapshot is None:
                 asset_label = html.escape(str(rule["asset_name"] or rule["asset_code"]))
@@ -386,7 +393,10 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                 if snapshot.pricing_asset_code and snapshot.pricing_asset_code != snapshot.asset_code
                 else ""
             )
-            extra_lines = ""
+            extra_lines = f"  参考定投：{html.escape(snapshot_dca_action(snapshot))}\n"
+            risk = snapshot_risk_warning(snapshot)
+            if risk in HIGH_RISK_WARNING_LABELS:
+                extra_lines += f"  {html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n"
             if getattr(snapshot, "score_delta_reason", None):
                 extra_lines += f"  较上次：{html.escape(snapshot.score_delta_reason)}\n"
             if getattr(snapshot, "crowding_ratio", None) is not None:
