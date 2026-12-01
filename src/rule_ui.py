@@ -90,12 +90,9 @@ def summary(snapshot):
         if snapshot.pricing_asset_code and snapshot.pricing_asset_code != snapshot.asset_code
         else ''
     )
-    is_v2 = str(getattr(snapshot, 'scoring_model', 'v1') or 'v1').lower() == 'v2'
     score_breakdown_line = (
         f'估值 {snapshot.valuation_score:.0f}/45 · 长期 {snapshot.long_term_score:.0f}/25 · '
         f'战术 {snapshot.tactical_score:.0f}/20 · 拥挤 {snapshot.crowding_score:.0f}/10\n'
-        if is_v2
-        else f'估值 {snapshot.valuation_score:.0f}/50 · 长期 {snapshot.long_term_score:.0f}/30 · 战术 {snapshot.tactical_score:.0f}/20\n'
     )
     delta_line = (
         f'较上次：{html.escape(snapshot.score_delta_reason)}\n'
@@ -126,11 +123,7 @@ def summary(snapshot):
         f'计算时间：{html.escape(snapshot.snapshot_at)}'
     )
     if snapshot.technical_price_basis == 'unavailable':
-        text += (
-            '\n⚠️ 部分评分：不包含 MA200、RSI14 和拥挤度。'
-            if is_v2
-            else '\n⚠️ 部分评分：不包含 MA200、52 周回撤和 RSI。'
-        )
+        text += '\n⚠️ 部分评分：不包含 MA200、RSI14 和拥挤度。'
     elif snapshot.technical_price_basis == 'qfq_history_close':
         text += '\n⚠️ 使用历史收盘价，未使用实时行情。'
     if snapshot.data_quality != 'OK' and snapshot.data_notes:
@@ -243,17 +236,16 @@ async def rule_callback(update, context):
             data['benchmark_name'] = data['benchmark_name'] or data['benchmark_code']
             if not data.get('pricing_asset_code'):
                 data['pricing_asset_code'] = data.get('rule_pricing_asset_code')
-            if (data.get('scoring_model') or 'v1').lower() == 'v2':
-                data['crowding_score'] = round(
-                    max(
-                        0.0,
-                        float(data.get('total_score') or 0)
-                        - float(data.get('valuation_score') or 0)
-                        - float(data.get('long_term_score') or 0)
-                        - float(data.get('tactical_score') or 0),
-                    ),
-                    2,
-                )
+            data['crowding_score'] = round(
+                max(
+                    0.0,
+                    float(data.get('total_score') or 0)
+                    - float(data.get('valuation_score') or 0)
+                    - float(data.get('long_term_score') or 0)
+                    - float(data.get('tactical_score') or 0),
+                ),
+                2,
+            )
             data['data_notes'] = json.loads(data['data_notes'] or '[]')
             snapshot = OpportunitySnapshot(**{f.name: data[f.name] for f in fields(OpportunitySnapshot) if f.name in data})
             # Read exactly the summary's persisted snapshot: expanding never fetches providers.

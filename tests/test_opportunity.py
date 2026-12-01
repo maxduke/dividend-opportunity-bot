@@ -366,6 +366,7 @@ def test_unavailable_calendar_uses_valuation_safety_gate(monkeypatch):
         "dividend_yield2": 8.0,
         "pe1": 8.0,
         "pe2": 8.0,
+        "pb": 0.80,
     }
     bond = {"yield_date": "2026-08-23", "cn10y": 1.5, "source": "chinabond"}
     monkeypatch.setattr(
@@ -530,15 +531,14 @@ def test_level_icons_come_from_scoring_config():
 
 
 def test_alert_and_briefing_share_metric_lines():
-    from src.config import RSI_LABEL
     from src.opportunity import format_metric_lines
 
     snapshot = _snapshot(78, "STRONG")
     snapshot.dividend_yield_used = 5.42
     snapshot.dividend_bond_spread = 3.6
+    snapshot.pb = None
     snapshot.ma200_deviation = -0.0712
-    snapshot.drawdown_52w = None
-    snapshot.rsi6 = 28.44
+    snapshot.rsi14 = 33.24
 
     lines = format_metric_lines(snapshot)
 
@@ -546,8 +546,7 @@ def test_alert_and_briefing_share_metric_lines():
         "股息率：5.42%",
         "股息率—国债利差：3.60 个百分点",
         "MA200 偏离度：-7.1%",
-        "52 周回撤：暂无",
-        f"{RSI_LABEL}：28.4",
+        "RSI14：33.2",
     ]
     assert "\n".join(lines) in format_opportunity_alert(snapshot)
 
@@ -652,7 +651,6 @@ def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_
             context,
             spot_price=1.25,
             hist_df=history,
-            scoring_model="v2",
             market_df=market_df,
             previous_snapshot=prev,
         )
@@ -672,7 +670,7 @@ def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_
     assert "拥挤-10" in snap.score_delta_reason
 
     detail = format_opportunity_detail(snap)
-    assert "V2（多维增强）" in detail
+    assert "评分模型" not in detail
     assert "MA200：25 / 25" in detail
     assert "RSI14：20 / 20" in detail
     assert "交易拥挤度：0 / 10" in detail

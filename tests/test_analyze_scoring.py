@@ -100,9 +100,10 @@ def test_replay_price_adjustment_cli_defaults_to_hfq_and_allows_qfq_diagnostic(c
             **{column: [0.0] for column in (
                 "dividend_yield_score",
                 "spread_score",
+                "pb_score",
                 "ma200_score",
-                "drawdown_score",
-                "rsi_score",
+                "rsi14_score",
+                "crowding_subscore",
             )},
         }
     )
@@ -150,9 +151,10 @@ def test_replay_does_not_use_future_values_for_an_earlier_score():
     for column in (
         "dividend_yield_score",
         "spread_score",
+        "pb_score",
         "ma200_score",
-        "drawdown_score",
-        "rsi_score",
+        "rsi14_score",
+        "crowding_subscore",
         "total_score",
         "level",
         "valuation_date",
@@ -187,7 +189,7 @@ def test_v2_replay_no_lookahead_and_smart_dca(capsys):
     changed_market = market_prices.copy()
     changed_market.loc[changed_market["日期"] > pd.Timestamp(target), "收盘"] = 99999.0
 
-    kwargs = {"minimum_observations": 999, "minimum_span_years": 99, "scoring_model": "v2"}
+    kwargs = {"minimum_observations": 999, "minimum_span_years": 99}
     before = replay_scores(prices, valuations, bonds, market_prices=market_prices, **kwargs)
     after = replay_scores(changed_prices, valuations, bonds, market_prices=changed_market, **kwargs)
 
@@ -207,7 +209,7 @@ def test_v2_replay_no_lookahead_and_smart_dca(capsys):
 
     print_report(before)
     output = capsys.readouterr().out
-    assert "model=V2" in output
+    assert "6-factor orthogonal model" in output
     assert "pb_score:" in output
     assert "crowding_subscore:" in output
     assert "Smart DCA vs Fixed DCA" in output

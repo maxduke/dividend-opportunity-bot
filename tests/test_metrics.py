@@ -7,9 +7,9 @@ from src.metrics import (
     calculate_ma200,
     calculate_ma200_deviation,
     calculate_percentile,
-    score_drawdown,
+    score_crowding,
     score_ma200,
-    score_rsi,
+    score_rsi14,
 )
 
 
@@ -21,11 +21,12 @@ def test_ma200_requires_200_valid_closes():
 def test_ma200_and_deviation_boundaries():
     assert calculate_ma200([10] * 200) == 10
     assert calculate_ma200_deviation(10, 10) == 0
-    assert score_ma200(0.10) == 2
-    assert score_ma200(0.05) == 2
-    assert score_ma200(0) == 5
-    assert score_ma200(-0.05) == 10
-    assert score_ma200(-0.10) == 20
+    assert score_ma200(0.11) == 0
+    assert score_ma200(0.05) == 3
+    assert score_ma200(0) == 7
+    assert score_ma200(-0.05) == 13
+    assert score_ma200(-0.09) == 20
+    assert score_ma200(-0.10) == 25
 
 
 def test_52_week_requires_252_valid_closes():
@@ -34,23 +35,23 @@ def test_52_week_requires_252_valid_closes():
     assert calculate_52w_drawdown(80, 100) == pytest.approx(0.2)
 
 
-def test_drawdown_boundaries():
-    assert score_drawdown(0.0499) == 0
-    assert score_drawdown(0.05) == 2
-    assert score_drawdown(0.10) == 4
-    assert score_drawdown(0.15) == 6
-    assert score_drawdown(0.20) == 8
-    assert score_drawdown(0.25) == 10
+def test_rsi14_boundaries():
+    assert score_rsi14(65) == 0
+    assert score_rsi14(55) == 4
+    assert score_rsi14(45) == 8
+    assert score_rsi14(35) == 14
+    assert score_rsi14(28) == 18
+    assert score_rsi14(27.9) == 20
 
 
-def test_rsi_30_belongs_to_30_40_bucket():
-    assert score_rsi(70) == 0
-    assert score_rsi(60) == 2
-    assert score_rsi(50) == 4
-    assert score_rsi(40) == 8
-    assert score_rsi(30) == 12
-    assert score_rsi(20) == 16
-    assert score_rsi(19.99) == 20
+def test_crowding_boundaries():
+    assert score_crowding(0.70) == 10
+    assert score_crowding(0.85) == 8
+    assert score_crowding(1.00) == 5
+    assert score_crowding(1.20) == 2
+    assert score_crowding(1.50) == 0
+    assert score_crowding(None) == 0
+    assert score_crowding(0) == 0
 
 
 def test_percentile_direction_and_ties():
@@ -101,35 +102,35 @@ def test_v2_enhanced_metrics_and_no_lookahead():
     assert rs == pytest.approx(0.10 - 0.20)
 
 
-def test_v2_scoring_buckets_and_overheated_crowding_gate():
+def test_unified_scoring_buckets_and_overheated_crowding_gate():
     from src.metrics import (
-        classify_opportunity_level_v2,
-        score_crowding_v2,
-        score_dividend_yield_v2,
-        score_ma200_v2,
-        score_pb_v2,
-        score_rsi14_v2,
-        score_spread_or_ratio_v2,
+        classify_opportunity_level,
+        score_crowding,
+        score_dividend_bond_spread,
+        score_dividend_yield,
+        score_ma200,
+        score_pb,
+        score_rsi14,
     )
 
-    assert score_dividend_yield_v2(5.2) == 20.0
-    assert score_dividend_yield_v2(4.6, percentile=0.8) == 16.0
-    assert score_spread_or_ratio_v2(1.5, ratio=3.1) == 15.0
-    assert score_pb_v2(0.80) == 10.0
-    assert score_pb_v2(1.60) == 0.0
-    assert score_pb_v2(1.0, pb_percentile=0.2) == 8.0
-    assert score_ma200_v2(-0.12) == 25.0
-    assert score_ma200_v2(0.02) == 7.0
-    assert score_rsi14_v2(27.0) == 20.0
-    assert score_rsi14_v2(50.0) == 8.0
-    assert score_crowding_v2(0.70) == 10.0
-    assert score_crowding_v2(1.50) == 0.0
+    assert score_dividend_yield(5.2) == 20.0
+    assert score_dividend_yield(4.6, percentile=0.8) == 16.0
+    assert score_dividend_bond_spread(1.5, ratio=3.1) == 15.0
+    assert score_pb(0.80) == 10.0
+    assert score_pb(1.60) == 0.0
+    assert score_pb(1.0, pb_percentile=0.2) == 8.0
+    assert score_ma200(-0.12) == 25.0
+    assert score_ma200(0.02) == 7.0
+    assert score_rsi14(27.0) == 20.0
+    assert score_rsi14(50.0) == 8.0
+    assert score_crowding(0.70) == 10.0
+    assert score_crowding(1.50) == 0.0
 
     # Normal crowding permits STRONG/RARE; OVERHEATED caps at MODERATE
-    assert classify_opportunity_level_v2(90, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=0.9) == "RARE"
-    assert classify_opportunity_level_v2(90, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=1.60) == "MODERATE"
-    assert classify_opportunity_level_v2(78, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=1.75) == "MODERATE"
-    assert classify_opportunity_level_v2(80, valuation_score=15, scoring_mode="PERCENTILE", crowding_ratio=0.9) == "WATCH"
+    assert classify_opportunity_level(90, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=0.9) == "RARE"
+    assert classify_opportunity_level(90, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=1.60) == "MODERATE"
+    assert classify_opportunity_level(78, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=1.75) == "MODERATE"
+    assert classify_opportunity_level(80, valuation_score=15, scoring_mode="PERCENTILE", crowding_ratio=0.9) == "WATCH"
 
 
 def test_high_risk_warning_and_dca_recommendation():

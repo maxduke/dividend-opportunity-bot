@@ -22,10 +22,6 @@ from .config import (
     OPPORTUNITY_ALERT_COOLDOWN_MINUTES,
     OPPORTUNITY_LEVEL_LABELS,
     OPPORTUNITY_MAX_ALERTS_PER_DAY,
-    RSI_LABEL,
-    SCORING_MODEL,
-    SCORING_MODEL_LABELS,
-    SCORING_MODE_LABELS,
     TECHNICAL_BASIS_LABELS,
     TECHNICAL_HISTORY_DAYS,
     VALUATION_PERCENTILE_LOOKBACK_YEARS,
@@ -33,6 +29,7 @@ from .config import (
     VALUATION_PERCENTILE_MIN_SPAN_YEARS,
     VALUATION_SOURCE_LABELS,
     VALUATION_STALE_MAX_TRADING_DAYS,
+    SCORING_MODE_LABELS,
 )
 from .data_fetcher import (
     RealtimeQuote,
@@ -60,25 +57,19 @@ from .metrics import (
     calculate_relative_strength_60d,
     classify_crowding_level,
     classify_opportunity_level,
-    classify_opportunity_level_v2,
     is_level_upgrade,
     level_icon,
     recommend_dca_action,
-    score_crowding_v2,
+    score_crowding,
     score_dividend_bond_spread,
     score_dividend_yield,
-    score_dividend_yield_v2,
-    score_drawdown,
     score_ma200,
-    score_ma200_v2,
-    score_pb_v2,
-    score_rsi,
-    score_rsi14_v2,
-    score_spread_or_ratio_v2,
+    score_pb,
+    score_rsi14,
     total_score,
     valid_close_count,
 )
-from .scoring_config import CROWDING_OVERHEAT_THRESHOLD, V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY
+from .scoring_config import CROWDING_OVERHEAT_THRESHOLD
 from .utils import split_message
 from .valuation_fetcher import (
     BondCurve,
@@ -134,7 +125,7 @@ class OpportunitySnapshot:
     pb: Optional[float] = None
     pricing_asset_code: Optional[str] = None
     valuation_source: Optional[str] = None
-    scoring_model: str = "v1"
+    scoring_model: str = "v2"
     dividend_bond_ratio: Optional[float] = None
     pe_percentile: Optional[float] = None
     pb_percentile: Optional[float] = None
@@ -309,7 +300,6 @@ async def evaluate_opportunity(
     hist_df=None,
     quote: Optional[RealtimeQuote] = None,
     fetch_quote: bool = True,
-    scoring_model: Optional[str] = None,
     market_df=None,
     previous_snapshot=None,
 ) -> OpportunitySnapshot:
@@ -527,10 +517,6 @@ async def evaluate_opportunity(
     else:
         notes.append("依赖估值数据的利差不可用")
 
-    active_model = str(scoring_model or SCORING_MODEL).strip().lower()
-    if active_model not in ("v1", "v2"):
-        active_model = "v1"
-
     if not valuation_available:
         scoring_mode = "NONE"
     elif dy_percentile is not None and spread_percentile is not None:
@@ -540,46 +526,29 @@ async def evaluate_opportunity(
     else:
         scoring_mode = "MIXED"
 
-    if active_model == "v2":
-        dividend_yield_score = score_dividend_yield_v2(dividend_yield_used, dy_percentile)
-        spread_score = score_spread_or_ratio_v2(spread, dividend_bond_ratio, spread_percentile)
-        pb_score = score_pb_v2(pb, pb_percentile)
-        valuation_score = total_score(dividend_yield_score, spread_score, pb_score)
-        long_term_score = score_ma200_v2(ma_deviation)
-        tactical_score = score_rsi14_v2(rsi14)
-        crowding_score = score_crowding_v2(crowding_ratio)
-        score = total_score(valuation_score, long_term_score, tactical_score, crowding_score)
-        level = classify_opportunity_level_v2(
-            score,
-            valuation_available=valuation_available,
-            valuation_score=valuation_score,
-            stale_valuation=stale,
-            min_valuation_score=V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
-            scoring_mode=scoring_mode,
-            crowding_ratio=crowding_ratio,
-        )
-        if (
-            crowding_ratio is not None
-            and crowding_ratio >= CROWDING_OVERHEAT_THRESHOLD
-        ):
-            notes.append(
-                f"交易拥挤过热（量比 {crowding_ratio:.2f}），机会等级最高封顶为中等机会"
-            )
-    else:
-        dividend_yield_score = score_dividend_yield(dividend_yield_used, dy_percentile)
-        spread_score = score_dividend_bond_spread(spread, spread_percentile)
-        valuation_score = total_score(dividend_yield_score, spread_score)
-        long_term_score = total_score(score_ma200(ma_deviation), score_drawdown(drawdown))
-        tactical_score = score_rsi(rsi6)
-        crowding_score = 0.0
-        score = total_score(valuation_score, long_term_score, tactical_score)
-        level = classify_opportunity_level(
-            score,
-            valuation_available=valuation_available,
-            valuation_score=valuation_score,
-            stale_valuation=stale,
-            min_valuation_score=MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
-            scoring_mode=scoring_mode,
+    dividend_yield_score = score_dividend_yield(dividend_yield_used, dy_percentile)
+    spread_score = score_dividend_bond_spread(spread, dividend_bond_ratio, spread_percentile)
+    pb_score = score_pb(pb, pb_percentile)
+    valuation_score = total_score(dividend_yield_score, spread_score, pb_score)
+    long_term_score = score_ma200(ma_deviation)
+    tactical_score = score_rsi14(rsi14)
+    crowding_score = score_crowding(crowding_ratio)
+    score = total_score(valuation_score, long_term_score, tactical_score, crowding_score)
+    level = classify_opportunity_level(
+        score,
+        valuation_available=valuation_available,
+        valuation_score=valuation_score,
+        stale_valuation=stale,
+        min_valuation_score=MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
+        scoring_mode=scoring_mode,
+        crowding_ratio=crowding_ratio,
+    )
+    if (
+        crowding_ratio is not None
+        and crowding_ratio >= CROWDING_OVERHEAT_THRESHOLD
+    ):
+        notes.append(
+            f"交易拥挤过热（量比 {crowding_ratio:.2f}），机会等级最高封顶为中等机会"
         )
     data_quality = _quality(
         valuation_available,
@@ -637,7 +606,7 @@ async def evaluate_opportunity(
         technical_price_date=technical_price_date,
         technical_price_basis=technical_price_basis,
         pricing_asset_code=pricing_code,
-        scoring_model=active_model,
+        scoring_model="v2",
         dividend_bond_ratio=dividend_bond_ratio,
         pe_percentile=pe_percentile,
         pb_percentile=pb_percentile,
@@ -658,16 +627,13 @@ async def evaluate_opportunity(
         previous_snapshot, snapshot
     )
     logger.info(
-        "[OPPORTUNITY] %s / asset %s Model=%s DY=%s CN10Y=%s Spread=%s MADev=%s DD52=%s RSI6=%s RSI14=%s Crowd=%s Score=%s Level=%s Mode=%s",
+        "[OPPORTUNITY] %s / asset %s DY=%s CN10Y=%s Spread=%s MADev=%s RSI14=%s Crowd=%s Score=%s Level=%s Mode=%s",
         benchmark_code,
         asset_code,
-        active_model,
         dividend_yield_used,
         cn10y,
         spread,
         ma_deviation,
-        drawdown,
-        rsi6,
         rsi14,
         crowding_ratio,
         score,
@@ -954,14 +920,10 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         "level-upgrade": "机会等级升级",
     }.get(alert_reason or "")
     trigger_line = f"触发原因：<b>{trigger}</b>\n\n" if trigger else ""
-    is_v2 = str(snapshot.scoring_model or "v1").lower() == "v2"
-    partial_metrics_text = (
-        "MA200 / RSI14 / 拥挤度" if is_v2 else f"MA200 / 52 周回撤 / {RSI_LABEL}"
-    )
     partial_warning = (
         "⚠️ <b>部分评分</b>\n\n"
         "复权技术历史数据不可用。\n"
-        f"本次结果不包含 {partial_metrics_text}。\n"
+        "本次结果不包含 MA200 / RSI14 / 拥挤度。\n"
         "请勿将其理解为完整的 0–100 红利机会评分。\n\n"
         if snapshot.technical_price_basis == "unavailable"
         else ""
@@ -997,82 +959,36 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         if snapshot.dividend_bond_ratio is not None
         else ""
     )
-    ma60_line = (
-        f"MA60 偏离：{f(snapshot.ma60_deviation * 100, 2, '%')}\n"
-        if snapshot.ma60_deviation is not None
-        else ""
-    )
-    rsi14_line = f"RSI14：{f(snapshot.rsi14, 2)}\n" if snapshot.rsi14 is not None else ""
-    crowding_lines = ""
-    if snapshot.crowding_ratio is not None or snapshot.relative_strength_60d is not None:
-        crowd_label = _display_label(CROWDING_LEVEL_LABELS, snapshot.crowding_level)
-        c_part = (
-            f"交易拥挤度（20/120量比）：{f(snapshot.crowding_ratio, 2, 'x')}（{html.escape(crowd_label)}）\n"
-            if snapshot.crowding_ratio is not None
-            else ""
-        )
-        rs_part = (
-            f"相对沪深300（60日）：{snapshot.relative_strength_60d * 100:+.2f}%\n"
-            if snapshot.relative_strength_60d is not None
-            else ""
-        )
-        crowding_lines = f"🌊 <b>拥挤与风格</b>\n{c_part}{rs_part}\n"
     delta_line = (
         f"较上次：{html.escape(snapshot.score_delta_reason)}\n"
         if snapshot.score_delta_reason
         else ""
     )
 
-    model_line = (
-        f"评分模型：<code>{html.escape(_display_label(SCORING_MODEL_LABELS, snapshot.scoring_model))}</code>\n"
-        if is_v2
+    pb_score = score_pb(snapshot.pb, snapshot.pb_percentile)
+    rs_line = (
+        f"相对沪深300（60日）：{snapshot.relative_strength_60d * 100:+.2f}%\n"
+        if snapshot.relative_strength_60d is not None
         else ""
     )
-    if is_v2:
-        val_max, lt_max, tac_max = 45, 25, 20
-        pb_score = score_pb_v2(snapshot.pb, snapshot.pb_percentile)
-        rs_line = (
-            f"相对沪深300（60日）：{snapshot.relative_strength_60d * 100:+.2f}%\n"
-            if snapshot.relative_strength_60d is not None
-            else ""
+    crowding_section = (
+        f"🌊 <b>拥挤风控</b> {snapshot.crowding_score:.0f} / 10\n\n"
+        + (
+            f"交易拥挤度（20/120量比）：{f(snapshot.crowding_ratio, 2, 'x')}（{html.escape(_display_label(CROWDING_LEVEL_LABELS, snapshot.crowding_level))}）\n"
+            if snapshot.crowding_ratio is not None
+            else "交易拥挤度（20/120量比）：暂无\n"
         )
-        crowding_section = (
-            f"🌊 <b>拥挤风控</b> {snapshot.crowding_score:.0f} / 10\n\n"
-            + (
-                f"交易拥挤度（20/120量比）：{f(snapshot.crowding_ratio, 2, 'x')}（{html.escape(_display_label(CROWDING_LEVEL_LABELS, snapshot.crowding_level))}）\n"
-                if snapshot.crowding_ratio is not None
-                else "交易拥挤度（20/120量比）：暂无\n"
-            )
-            + f"{rs_line}\n"
-        )
-        long_term_detail_lines = ""
-        tactical_detail_lines = f"RSI14：{f(snapshot.rsi14, 2)}\n\n"
-        breakdown = (
-            f"🧮 <b>评分明细</b>\n"
-            f"股息率：{snapshot.dividend_yield_score:.0f} / 20\n"
-            f"利差/比值：{snapshot.spread_score:.0f} / 15\n"
-            f"PB 估值：{pb_score:.0f} / 10\n"
-            f"MA200：{score_ma200_v2(snapshot.ma200_deviation):.0f} / 25\n"
-            f"RSI14：{score_rsi14_v2(snapshot.rsi14):.0f} / 20\n"
-            f"交易拥挤度：{score_crowding_v2(snapshot.crowding_ratio):.0f} / 10\n\n"
-        )
-    else:
-        val_max, lt_max, tac_max = 50, 30, 20
-        crowding_section = crowding_lines
-        long_term_detail_lines = (
-            f"{ma60_line}"
-            f"52 周高点：{f(snapshot.high_52w, 3)}\n"
-            f"回撤：{f(None if snapshot.drawdown_52w is None else snapshot.drawdown_52w * 100, 2, '%')}\n"
-        )
-        tactical_detail_lines = f"{RSI_LABEL}：{f(snapshot.rsi6, 2)}\n{rsi14_line}\n"
-        breakdown = (
-            f"🧮 <b>评分明细</b>\n"
-            f"股息率：{snapshot.dividend_yield_score:.0f} / 30\n"
-            f"股息率—国债利差：{snapshot.spread_score:.0f} / 20\n"
-            f"MA200：{score_ma200(snapshot.ma200_deviation):.0f} / 20\n"
-            f"52 周回撤：{score_drawdown(snapshot.drawdown_52w):.0f} / 10\n"
-            f"{RSI_LABEL}：{score_rsi(snapshot.rsi6):.0f} / 20\n\n"
-        )
+        + f"{rs_line}\n"
+    )
+    breakdown = (
+        f"🧮 <b>评分明细</b>\n"
+        f"股息率：{snapshot.dividend_yield_score:.0f} / 20\n"
+        f"利差/比值：{snapshot.spread_score:.0f} / 15\n"
+        f"PB 估值：{pb_score:.0f} / 10\n"
+        f"MA200：{score_ma200(snapshot.ma200_deviation):.0f} / 25\n"
+        f"RSI14：{score_rsi14(snapshot.rsi14):.0f} / 20\n"
+        f"交易拥挤度：{score_crowding(snapshot.crowding_ratio):.0f} / 10\n\n"
+    )
 
     if snapshot.valuation_source in (None, "", "csindex"):
         valuation_date_line = f"中证估值：{html.escape(snapshot.valuation_date or '暂无')}\n"
@@ -1095,7 +1011,7 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"{safe_asset} (<code>{html.escape(snapshot.asset_code)}</code>)\n"
         f"{proxy_line}"
         f"估值基准：{safe_benchmark} (<code>{html.escape(snapshot.benchmark_code)}</code>)\n\n"
-        f"📊 <b>估值</b> {snapshot.valuation_score:.0f} / {val_max}\n\n"
+        f"📊 <b>估值</b> {snapshot.valuation_score:.0f} / 45\n\n"
         f"股息率\n"
         f"D/P1：{f(snapshot.dividend_yield1, 2, '%')}\n"
         f"D/P2：{f(snapshot.dividend_yield2, 2, '%')}（使用：{CSI_DIVIDEND_YIELD_FIELD}）\n\n"
@@ -1106,19 +1022,17 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"利差分位：{spread_percentile}\n"
         f"{pe_pct_line}"
         f"{pb_pct_line}"
-        f"评分模式：<code>{html.escape(_display_label(SCORING_MODE_LABELS, snapshot.scoring_mode))}</code>\n"
-        f"{model_line}\n"
+        f"评分模式：<code>{html.escape(_display_label(SCORING_MODE_LABELS, snapshot.scoring_mode))}</code>\n\n"
         f"中国十年期国债：{f(snapshot.cn10y, 2, '%')}"
         f"（{html.escape(snapshot.cn10y_source or '暂无')}）\n"
         f"股息率—国债利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}\n"
         f"{ratio_line}\n"
-        f"📉 <b>长期</b> {snapshot.long_term_score:.0f} / {lt_max}\n\n"
+        f"📉 <b>长期</b> {snapshot.long_term_score:.0f} / 25\n\n"
         f"{price_lines}"
         f"MA200：{f(snapshot.ma200, 3)}\n"
-        f"偏离度：{f(None if snapshot.ma200_deviation is None else snapshot.ma200_deviation * 100, 2, '%')}\n"
-        f"{long_term_detail_lines}\n"
-        f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / {tac_max}\n\n"
-        f"{tactical_detail_lines}"
+        f"偏离度：{f(None if snapshot.ma200_deviation is None else snapshot.ma200_deviation * 100, 2, '%')}\n\n"
+        f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / 20\n\n"
+        f"RSI14：{f(snapshot.rsi14, 2)}\n\n"
         f"{crowding_section}"
         f"{breakdown}"
         f"总分：<b>{snapshot.total_score:.0f} / 100</b>\n\n"
@@ -1138,26 +1052,17 @@ def format_metric_lines(snapshot: OpportunitySnapshot) -> list[str]:
     def f(value, digits, suffix="", scale=1):
         return "暂无" if value is None else f"{float(value) * scale:.{digits}f}{suffix}"
 
-    if str(snapshot.scoring_model or "v1").lower() == "v2":
-        lines = [
-            f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}",
-            f"股息率—国债利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}",
-        ]
-        if snapshot.pb is not None:
-            lines.append(f"PB：{f(snapshot.pb, 2)}")
-        lines.extend([
-            f"MA200 偏离度：{f(snapshot.ma200_deviation, 1, '%', 100)}",
-            f"RSI14：{f(snapshot.rsi14, 1)}",
-        ])
-        return lines
-
-    return [
+    lines = [
         f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}",
         f"股息率—国债利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}",
-        f"MA200 偏离度：{f(snapshot.ma200_deviation, 1, '%', 100)}",
-        f"52 周回撤：{f(snapshot.drawdown_52w, 1, '%', 100)}",
-        f"{RSI_LABEL}：{f(snapshot.rsi6, 1)}",
     ]
+    if snapshot.pb is not None:
+        lines.append(f"PB：{f(snapshot.pb, 2)}")
+    lines.extend([
+        f"MA200 偏离度：{f(snapshot.ma200_deviation, 1, '%', 100)}",
+        f"RSI14：{f(snapshot.rsi14, 1)}",
+    ])
+    return lines
 
 
 def format_opportunity_alert(snapshot: OpportunitySnapshot, reason: Optional[str] = None) -> str:
@@ -1173,18 +1078,11 @@ def format_opportunity_alert(snapshot: OpportunitySnapshot, reason: Optional[str
         if snapshot.pricing_asset_code and snapshot.pricing_asset_code != snapshot.asset_code
         else ""
     )
-    is_v2 = str(snapshot.scoring_model or "v1").lower() == "v2"
     score_lines = (
         f"估值：{snapshot.valuation_score:.0f}/45\n"
         f"长期：{snapshot.long_term_score:.0f}/25\n"
         f"战术：{snapshot.tactical_score:.0f}/20\n"
         f"拥挤风控：{snapshot.crowding_score:.0f}/10\n\n"
-        if is_v2
-        else (
-            f"估值：{snapshot.valuation_score:.0f}/50\n"
-            f"长期：{snapshot.long_term_score:.0f}/30\n"
-            f"战术：{snapshot.tactical_score:.0f}/20\n\n"
-        )
     )
     risk = snapshot_risk_warning(snapshot)
     risk_block = f"{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n\n" if risk in HIGH_RISK_WARNING_LABELS else ""
