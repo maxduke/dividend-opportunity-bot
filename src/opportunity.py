@@ -13,11 +13,9 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from .config import (
-    BROAD_MARKET_SYMBOL,
     CROWDING_LEVEL_LABELS,
     CSI_DIVIDEND_YIELD_FIELD,
     DATA_QUALITY_LABELS,
-    KEY_BROAD_MARKET_CACHE,
     KEY_HIST_CACHE,
     MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
     OPPORTUNITY_ALERT_COOLDOWN_MINUTES,
@@ -41,7 +39,6 @@ from .data_fetcher import (
     build_indicator_close_series,
     calculate_rsi,
     calculate_rsi_wilder,
-    get_broad_market_history_cached,
     get_history_data_cached,
     runtime_history_is_usable,
 )
@@ -69,15 +66,11 @@ from .metrics import (
     score_dividend_yield,
     score_dividend_yield_v2,
     score_drawdown,
-    score_drawdown_v2,
     score_ma200,
     score_ma200_v2,
-    score_ma60_v2,
     score_pb_v2,
-    score_relative_strength_v2,
     score_rsi,
     score_rsi14_v2,
-    score_rsi6_v2,
     score_spread_or_ratio_v2,
     total_score,
     valid_close_count,
@@ -392,19 +385,12 @@ async def evaluate_opportunity(
             crowding_level = classify_crowding_level(crowding_ratio)
 
     relative_strength_60d = None
-    if technical_basis_available:
-        resolved_market = market_df
-        if resolved_market is None:
-            if supplied_history:
-                resolved_market = bot_data.get(KEY_BROAD_MARKET_CACHE, {}).get(BROAD_MARKET_SYMBOL)
-            else:
-                resolved_market = await get_broad_market_history_cached(context, now)
-        if resolved_market is not None and not resolved_market.empty:
-            mkt_col = next((col for col in ("收盘", "close") if col in resolved_market.columns), None)
-            if mkt_col is not None:
-                relative_strength_60d = calculate_relative_strength_60d(
-                    closes, resolved_market[mkt_col]
-                )
+    if technical_basis_available and market_df is not None and not market_df.empty:
+        mkt_col = next((col for col in ("收盘", "close") if col in market_df.columns), None)
+        if mkt_col is not None:
+            relative_strength_60d = calculate_relative_strength_60d(
+                closes, market_df[mkt_col]
+            )
 
     technical_complete = ma200 is not None and high_52w is not None
     technical_price_basis = (
@@ -556,16 +542,9 @@ async def evaluate_opportunity(
         spread_score = score_spread_or_ratio_v2(spread, dividend_bond_ratio, spread_percentile)
         pb_score = score_pb_v2(pb, pb_percentile)
         valuation_score = total_score(dividend_yield_score, spread_score, pb_score)
-        long_term_score = total_score(
-            score_ma200_v2(ma_deviation),
-            score_drawdown_v2(drawdown),
-            score_ma60_v2(ma60_deviation),
-        )
-        tactical_score = total_score(score_rsi14_v2(rsi14), score_rsi6_v2(rsi6))
-        crowding_score = total_score(
-            score_crowding_v2(crowding_ratio),
-            score_relative_strength_v2(relative_strength_60d),
-        )
+        long_term_score = score_ma200_v2(ma_deviation)
+        tactical_score = score_rsi14_v2(rsi14)
+        crowding_score = score_crowding_v2(crowding_ratio)
         score = total_score(valuation_score, long_term_score, tactical_score, crowding_score)
         level = classify_opportunity_level_v2(
             score,
@@ -908,10 +887,14 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         "level-upgrade": "机会等级升级",
     }.get(alert_reason or "")
     trigger_line = f"触发原因：<b>{trigger}</b>\n\n" if trigger else ""
+    is_v2 = str(snapshot.scoring_model or "v1").lower() == "v2"
+    partial_metrics_text = (
+        "MA200 / RSI14 / 拥挤度" if is_v2 else f"MA200 / 52 周回撤 / {RSI_LABEL}"
+    )
     partial_warning = (
         "⚠️ <b>部分评分</b>\n\n"
         "复权技术历史数据不可用。\n"
-        f"本次结果不包含 MA200 / 52 周回撤 / {RSI_LABEL}。\n"
+        f"本次结果不包含 {partial_metrics_text}。\n"
         "请勿将其理解为完整的 0–100 红利机会评分。\n\n"
         if snapshot.technical_price_basis == "unavailable"
         else ""
@@ -973,44 +956,48 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         else ""
     )
 
-    is_v2 = str(snapshot.scoring_model or "v1").lower() == "v2"
     model_line = (
         f"评分模型：<code>{html.escape(_display_label(SCORING_MODEL_LABELS, snapshot.scoring_model))}</code>\n"
         if is_v2
         else ""
     )
     if is_v2:
-        val_max, lt_max, tac_max = 45, 25, 15
+        val_max, lt_max, tac_max = 45, 25, 20
         pb_score = score_pb_v2(snapshot.pb, snapshot.pb_percentile)
+        rs_line = (
+            f"相对沪深300（60日）：{snapshot.relative_strength_60d * 100:+.2f}%\n"
+            if snapshot.relative_strength_60d is not None
+            else ""
+        )
         crowding_section = (
-            f"🌊 <b>拥挤与风格</b> {snapshot.crowding_score:.0f} / 15\n\n"
+            f"🌊 <b>拥挤风控</b> {snapshot.crowding_score:.0f} / 10\n\n"
             + (
                 f"交易拥挤度（20/120量比）：{f(snapshot.crowding_ratio, 2, 'x')}（{html.escape(_display_label(CROWDING_LEVEL_LABELS, snapshot.crowding_level))}）\n"
                 if snapshot.crowding_ratio is not None
                 else "交易拥挤度（20/120量比）：暂无\n"
             )
-            + (
-                f"相对沪深300（60日）：{snapshot.relative_strength_60d * 100:+.2f}%\n\n"
-                if snapshot.relative_strength_60d is not None
-                else "相对沪深300（60日）：暂无\n\n"
-            )
+            + f"{rs_line}\n"
         )
+        long_term_detail_lines = ""
+        tactical_detail_lines = f"RSI14：{f(snapshot.rsi14, 2)}\n\n"
         breakdown = (
             f"🧮 <b>评分明细</b>\n"
             f"股息率：{snapshot.dividend_yield_score:.0f} / 20\n"
             f"利差/比值：{snapshot.spread_score:.0f} / 15\n"
             f"PB 估值：{pb_score:.0f} / 10\n"
-            f"MA200：{score_ma200_v2(snapshot.ma200_deviation):.0f} / 15\n"
-            f"52 周回撤：{score_drawdown_v2(snapshot.drawdown_52w):.0f} / 5\n"
-            f"MA60 偏离：{score_ma60_v2(snapshot.ma60_deviation):.0f} / 5\n"
-            f"RSI14：{score_rsi14_v2(snapshot.rsi14):.0f} / 10\n"
-            f"{RSI_LABEL}：{score_rsi6_v2(snapshot.rsi6):.0f} / 5\n"
-            f"交易拥挤度：{score_crowding_v2(snapshot.crowding_ratio):.0f} / 10\n"
-            f"相对沪深300：{score_relative_strength_v2(snapshot.relative_strength_60d):.0f} / 5\n\n"
+            f"MA200：{score_ma200_v2(snapshot.ma200_deviation):.0f} / 25\n"
+            f"RSI14：{score_rsi14_v2(snapshot.rsi14):.0f} / 20\n"
+            f"交易拥挤度：{score_crowding_v2(snapshot.crowding_ratio):.0f} / 10\n\n"
         )
     else:
         val_max, lt_max, tac_max = 50, 30, 20
         crowding_section = crowding_lines
+        long_term_detail_lines = (
+            f"{ma60_line}"
+            f"52 周高点：{f(snapshot.high_52w, 3)}\n"
+            f"回撤：{f(None if snapshot.drawdown_52w is None else snapshot.drawdown_52w * 100, 2, '%')}\n"
+        )
+        tactical_detail_lines = f"{RSI_LABEL}：{f(snapshot.rsi6, 2)}\n{rsi14_line}\n"
         breakdown = (
             f"🧮 <b>评分明细</b>\n"
             f"股息率：{snapshot.dividend_yield_score:.0f} / 30\n"
@@ -1057,12 +1044,9 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"{price_lines}"
         f"MA200：{f(snapshot.ma200, 3)}\n"
         f"偏离度：{f(None if snapshot.ma200_deviation is None else snapshot.ma200_deviation * 100, 2, '%')}\n"
-        f"{ma60_line}"
-        f"52 周高点：{f(snapshot.high_52w, 3)}\n"
-        f"回撤：{f(None if snapshot.drawdown_52w is None else snapshot.drawdown_52w * 100, 2, '%')}\n\n"
+        f"{long_term_detail_lines}\n"
         f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / {tac_max}\n\n"
-        f"{RSI_LABEL}：{f(snapshot.rsi6, 2)}\n"
-        f"{rsi14_line}\n"
+        f"{tactical_detail_lines}"
         f"{crowding_section}"
         f"{breakdown}"
         f"总分：<b>{snapshot.total_score:.0f} / 100</b>\n\n"
@@ -1081,6 +1065,19 @@ def format_metric_lines(snapshot: OpportunitySnapshot) -> list[str]:
     """Key metrics shared by the compact alert and the daily briefing."""
     def f(value, digits, suffix="", scale=1):
         return "暂无" if value is None else f"{float(value) * scale:.{digits}f}{suffix}"
+
+    if str(snapshot.scoring_model or "v1").lower() == "v2":
+        lines = [
+            f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}",
+            f"股息率—国债利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}",
+        ]
+        if snapshot.pb is not None:
+            lines.append(f"PB：{f(snapshot.pb, 2)}")
+        lines.extend([
+            f"MA200 偏离度：{f(snapshot.ma200_deviation, 1, '%', 100)}",
+            f"RSI14：{f(snapshot.rsi14, 1)}",
+        ])
+        return lines
 
     return [
         f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}",
@@ -1108,8 +1105,8 @@ def format_opportunity_alert(snapshot: OpportunitySnapshot, reason: Optional[str
     score_lines = (
         f"估值：{snapshot.valuation_score:.0f}/45\n"
         f"长期：{snapshot.long_term_score:.0f}/25\n"
-        f"战术：{snapshot.tactical_score:.0f}/15\n"
-        f"拥挤与风格：{snapshot.crowding_score:.0f}/15\n\n"
+        f"战术：{snapshot.tactical_score:.0f}/20\n"
+        f"拥挤风控：{snapshot.crowding_score:.0f}/10\n\n"
         if is_v2
         else (
             f"估值：{snapshot.valuation_score:.0f}/50\n"

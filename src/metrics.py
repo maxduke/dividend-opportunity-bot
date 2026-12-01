@@ -20,15 +20,11 @@ from .scoring_config import (
     SPREAD_BUCKETS,
     V2_CROWDING_BUCKETS,
     V2_DIVIDEND_YIELD_BUCKETS,
-    V2_DRAWDOWN_BUCKETS,
     V2_MA200_BUCKETS,
-    V2_MA60_BUCKETS,
     V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
     V2_PB_BUCKETS,
     V2_RATIO_BUCKETS,
-    V2_RS60_BUCKETS,
     V2_RSI14_BUCKETS,
-    V2_RSI6_BUCKETS,
     V2_SPREAD_BUCKETS,
 )
 
@@ -409,23 +405,11 @@ def score_pb_v2(pb: Optional[float], pb_percentile: Optional[float] = None) -> f
 
 
 def score_ma200_v2(deviation: Optional[float]) -> float:
-    return _clamp_score(_operator_bucket_score(deviation, V2_MA200_BUCKETS), 15)
-
-
-def score_drawdown_v2(drawdown: Optional[float]) -> float:
-    return _clamp_score(_bucket_score(drawdown, V2_DRAWDOWN_BUCKETS, 5), 5)
-
-
-def score_ma60_v2(deviation: Optional[float]) -> float:
-    return _clamp_score(_operator_bucket_score(deviation, V2_MA60_BUCKETS), 5)
+    return _clamp_score(_operator_bucket_score(deviation, V2_MA200_BUCKETS), 25)
 
 
 def score_rsi14_v2(rsi14: Optional[float]) -> float:
-    return _clamp_score(_descending_bucket_score(rsi14, V2_RSI14_BUCKETS, 10), 10)
-
-
-def score_rsi6_v2(rsi6: Optional[float]) -> float:
-    return _clamp_score(_descending_bucket_score(rsi6, V2_RSI6_BUCKETS, 5), 5)
+    return _clamp_score(_descending_bucket_score(rsi14, V2_RSI14_BUCKETS, 20), 20)
 
 
 def score_crowding_v2(crowding_ratio: Optional[float]) -> float:
@@ -438,10 +422,6 @@ def score_crowding_v2(crowding_ratio: Optional[float]) -> float:
     if not math.isfinite(value) or value <= 0:
         return 0.0
     return _clamp_score(_descending_bucket_score(value, V2_CROWDING_BUCKETS, 10), 10)
-
-
-def score_relative_strength_v2(rs60: Optional[float]) -> float:
-    return _clamp_score(_descending_bucket_score(rs60, V2_RS60_BUCKETS, 5), 5)
 
 
 def classify_opportunity_level_v2(

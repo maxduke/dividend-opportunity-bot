@@ -54,7 +54,7 @@ OPPORTUNITY_LEVELS = (
     (85, "RARE", "🔥"),
 )
 
-# --- V2 enhanced scoring buckets (total 100 = 45 valuation + 25 long-term + 15 tactical + 15 crowding/RS) ---
+# --- V2 enhanced scoring buckets (6 orthogonal factors: 45 valuation + 25 MA200 + 20 RSI14 + 10 crowding) ---
 
 V2_DIVIDEND_YIELD_BUCKETS = (
     (3.0, 0),
@@ -89,43 +89,19 @@ V2_PB_BUCKETS = (
 
 V2_MA200_BUCKETS = (
     (">", 0.10, 0),
-    (">=", 0.05, 2),
-    (">=", 0.0, 4),
-    (">=", -0.05, 8),
-    (">", -0.10, 12),
-    (">=", float("-inf"), 15),
-)
-
-V2_DRAWDOWN_BUCKETS = (
-    (0.05, 0),
-    (0.10, 1),
-    (0.15, 2),
-    (0.20, 3),
-    (0.25, 4),
-)
-
-V2_MA60_BUCKETS = (
-    (">", 0.05, 0),
-    (">=", 0.0, 1),
-    (">=", -0.03, 2),
-    (">=", -0.06, 4),
-    (">=", float("-inf"), 5),
+    (">=", 0.05, 3),
+    (">=", 0.0, 7),
+    (">=", -0.05, 13),
+    (">", -0.10, 20),
+    (">=", float("-inf"), 25),
 )
 
 V2_RSI14_BUCKETS = (
     (65, 0),
-    (55, 2),
-    (45, 4),
-    (35, 7),
-    (28, 9),
-)
-
-V2_RSI6_BUCKETS = (
-    (70, 0),
-    (55, 1),
-    (40, 2),
-    (30, 3),
-    (20, 4),
+    (55, 4),
+    (45, 8),
+    (35, 14),
+    (28, 18),
 )
 
 V2_CROWDING_BUCKETS = (
@@ -133,13 +109,6 @@ V2_CROWDING_BUCKETS = (
     (1.10, 2),
     (0.90, 5),
     (0.75, 8),
-)
-
-V2_RS60_BUCKETS = (
-    (0.08, 0),
-    (0.02, 1),
-    (-0.03, 2),
-    (-0.08, 4),
 )
 
 CROWDING_OVERHEAT_THRESHOLD = 1.60

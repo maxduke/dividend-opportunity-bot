@@ -106,11 +106,9 @@ def test_v2_scoring_buckets_and_overheated_crowding_gate():
         classify_opportunity_level_v2,
         score_crowding_v2,
         score_dividend_yield_v2,
-        score_ma60_v2,
+        score_ma200_v2,
         score_pb_v2,
-        score_relative_strength_v2,
         score_rsi14_v2,
-        score_rsi6_v2,
         score_spread_or_ratio_v2,
     )
 
@@ -120,12 +118,12 @@ def test_v2_scoring_buckets_and_overheated_crowding_gate():
     assert score_pb_v2(0.80) == 10.0
     assert score_pb_v2(1.60) == 0.0
     assert score_pb_v2(1.0, pb_percentile=0.2) == 8.0
-    assert score_ma60_v2(-0.07) == 5.0
-    assert score_rsi14_v2(27.0) == 10.0
-    assert score_rsi6_v2(19.0) == 5.0
+    assert score_ma200_v2(-0.12) == 25.0
+    assert score_ma200_v2(0.02) == 7.0
+    assert score_rsi14_v2(27.0) == 20.0
+    assert score_rsi14_v2(50.0) == 8.0
     assert score_crowding_v2(0.70) == 10.0
     assert score_crowding_v2(1.50) == 0.0
-    assert score_relative_strength_v2(-0.10) == 5.0
 
     # Normal crowding permits STRONG/RARE; OVERHEATED caps at MODERATE
     assert classify_opportunity_level_v2(90, valuation_score=40, scoring_mode="PERCENTILE", crowding_ratio=0.9) == "RARE"

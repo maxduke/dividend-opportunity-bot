@@ -583,7 +583,6 @@ def test_evaluate_opportunity_uses_pricing_proxy_and_displays_pb_and_source(monk
     monkeypatch.setattr("src.opportunity.runtime_history_is_usable", lambda df, *a: df is not None)
     monkeypatch.setattr("src.opportunity.get_history_data_cached", hist_fetch)
     monkeypatch.setattr("src.opportunity._fetch_all_realtime_quotes", quote_fetch)
-    monkeypatch.setattr("src.opportunity.get_broad_market_history_cached", AsyncMock(return_value=None))
     monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=valuation))
     monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond))
     monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: [])
@@ -607,10 +606,11 @@ def test_evaluate_opportunity_uses_pricing_proxy_and_displays_pb_and_source(monk
 
 
 def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_preload):
-    from src.opportunity import compute_score_attribution
+    from src.config import RSI_LABEL
+    from src.opportunity import compute_score_attribution, format_metric_lines
 
     dates = pd.bdate_range("2025-07-01", periods=300)
-    # Price drops on last days so MA200/DD/RSI are favorable, while turnover spikes (overheated crowding).
+    # Price drops on last days so MA200/RSI14 are favorable, while turnover spikes (overheated crowding).
     closes = [1.50] * 280 + [1.25] * 20
     amounts = [100.0] * 280 + [200.0] * 20
     history = pd.DataFrame({"收盘": closes, "成交额": amounts}, index=dates)
@@ -639,11 +639,11 @@ def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_
     monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: [bond])
     monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
 
-    prev = _snapshot(73, "MODERATE")
+    prev = _snapshot(78, "MODERATE")
     prev.scoring_model = "v2"
     prev.valuation_score = 40
     prev.long_term_score = 18
-    prev.tactical_score = 5
+    prev.tactical_score = 10
     prev.crowding_score = 10
 
     snap = asyncio.run(
@@ -660,18 +660,37 @@ def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_
 
     assert snap.scoring_model == "v2"
     assert snap.crowding_level == "OVERHEATED"
-    assert snap.total_score >= 75
+    assert snap.valuation_score == 45.0
+    assert snap.long_term_score == 25.0
+    assert snap.tactical_score == 20.0
+    assert snap.crowding_score == 0.0
+    assert snap.total_score == 90.0
     # Overheated crowding must cap STRONG/RARE down to MODERATE
     assert snap.level == "MODERATE"
     assert any("交易拥挤过热" in note for note in snap.data_notes)
     assert snap.score_delta is not None and snap.score_delta_reason is not None
-    assert "拥挤" in snap.score_delta_reason
+    assert "拥挤-10" in snap.score_delta_reason
 
     detail = format_opportunity_detail(snap)
     assert "V2（多维增强）" in detail
+    assert "MA200：25 / 25" in detail
+    assert "RSI14：20 / 20" in detail
+    assert "交易拥挤度：0 / 10" in detail
+    assert "MA60 偏离" not in detail
+    assert f"{RSI_LABEL}：" not in detail
     assert "交易拥挤度（20/120量比）：2.00x" in detail
     assert "股息率/国债比值：3.25x" in detail
     assert "较上次：" in detail
+
+    metric_lines = format_metric_lines(snap)
+    assert any(line == "PB：0.80" for line in metric_lines)
+    assert any(line.startswith("RSI14：") for line in metric_lines)
+    assert not any("52 周回撤" in line for line in metric_lines)
+
+    alert = format_opportunity_alert(snap)
+    assert "长期：25/25" in alert
+    assert "战术：20/20" in alert
+    assert "拥挤风控：0/10" in alert
 
     # Cross-model attribution returns None
     v1_prev = _snapshot(50, "WATCH")
