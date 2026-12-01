@@ -242,7 +242,7 @@ STARTUP_NO_BALANCE_MESSAGE = f"""⚠️ AKShare Proxy 不可用
 检测到 akshare-proxy-patch 已配置，但当前积分不足或 Token 无效。
 
 ETF 前复权历史数据可能无法获取，
-MA200 / 52周回撤 / {config.RSI_LABEL} 将在必要时自动降级关闭。
+MA200 / RSI14 / 拥挤度 将在必要时自动降级关闭。
 
 请检查：
 https://ak.cheapproxy.net

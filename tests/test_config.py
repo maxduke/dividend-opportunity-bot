@@ -17,8 +17,8 @@ import pytest
         ("FETCH_RETRY_DELAY_SECONDS", "-1"),
         ("DAILY_BRIEFING_TIMES", "25:00"),
         ("DAILY_BRIEFING_TIMES", "a:b"),
-        ("SCORING_MODEL", "v3"),
         ("BROAD_MARKET_SYMBOL", ""),
+        ("MIN_VALUATION_SCORE_FOR_OPPORTUNITY", "46"),
     ],
 )
 def test_invalid_config_is_reported_without_traceback(name, value):
@@ -65,7 +65,7 @@ def test_valid_briefing_times_are_accepted(briefing_times):
 
 
 @pytest.mark.parametrize("model", ["v1", "v2", "V2"])
-def test_valid_scoring_models_are_accepted(model):
+def test_legacy_scoring_model_env_is_ignored_without_error(model):
     environment = os.environ.copy()
     environment.update(
         {

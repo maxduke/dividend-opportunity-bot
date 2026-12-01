@@ -94,10 +94,11 @@ VALUATION_PERCENTILE_MIN_OBS = _parse_int('VALUATION_PERCENTILE_MIN_OBS', 252)
 VALUATION_PERCENTILE_MIN_SPAN_YEARS = _parse_float('VALUATION_PERCENTILE_MIN_SPAN_YEARS', 2.0)
 VALUATION_PERCENTILE_LOOKBACK_YEARS = _parse_int('VALUATION_PERCENTILE_LOOKBACK_YEARS', 5)
 CSI_DIVIDEND_YIELD_FIELD = os.getenv('CSI_DIVIDEND_YIELD_FIELD', '股息率2')
-SCORING_MODEL = os.getenv('SCORING_MODEL', 'v1').strip().lower()
+_LEGACY_SCORING_MODEL_ENV = os.getenv('SCORING_MODEL', '').strip().lower()
+SCORING_MODEL = 'v2'
 BROAD_MARKET_SYMBOL = os.getenv('BROAD_MARKET_SYMBOL', 'sh000300').strip()
 OPPORTUNITY_ALERT_THRESHOLD = _parse_float('OPPORTUNITY_ALERT_THRESHOLD', 60.0)
-MIN_VALUATION_SCORE_FOR_OPPORTUNITY = _parse_float('MIN_VALUATION_SCORE_FOR_OPPORTUNITY', 20.0)
+MIN_VALUATION_SCORE_FOR_OPPORTUNITY = _parse_float('MIN_VALUATION_SCORE_FOR_OPPORTUNITY', 18.0)
 OPPORTUNITY_ALERT_COOLDOWN_MINUTES = _parse_int('OPPORTUNITY_ALERT_COOLDOWN_MINUTES', 240)
 OPPORTUNITY_MAX_ALERTS_PER_DAY = _parse_int('OPPORTUNITY_MAX_ALERTS_PER_DAY', 1)
 
@@ -173,10 +174,6 @@ VALUATION_SOURCE_LABELS = {
     'etf_holdings': 'ETF持仓加权',
     'csv_import': '本地历史导入',
 }
-SCORING_MODEL_LABELS = {
-    'v1': 'V1（经典）',
-    'v2': 'V2（多维增强）',
-}
 CROWDING_LEVEL_LABELS = {
     'LOW': '低拥挤（筹码清爽）',
     'NORMAL': '正常',
@@ -241,15 +238,13 @@ def validate_config():
         )
     if CSI_DIVIDEND_YIELD_FIELD not in ('股息率1', '股息率2'):
         errors.append(f"CSI_DIVIDEND_YIELD_FIELD 必须是 股息率1 或 股息率2，当前值: {CSI_DIVIDEND_YIELD_FIELD}")
-    if SCORING_MODEL not in ('v1', 'v2'):
-        errors.append(f"SCORING_MODEL 必须是 v1 或 v2，当前值: {SCORING_MODEL}")
     if not BROAD_MARKET_SYMBOL:
         errors.append("BROAD_MARKET_SYMBOL 不能为空")
     if not 0 <= OPPORTUNITY_ALERT_THRESHOLD <= 100:
         errors.append(f"OPPORTUNITY_ALERT_THRESHOLD 必须在 0 到 100 之间，当前值: {OPPORTUNITY_ALERT_THRESHOLD}")
-    if not 0 <= MIN_VALUATION_SCORE_FOR_OPPORTUNITY <= 50:
+    if not 0 <= MIN_VALUATION_SCORE_FOR_OPPORTUNITY <= 45:
         errors.append(
-            "MIN_VALUATION_SCORE_FOR_OPPORTUNITY 必须在 0 到 50 之间，"
+            "MIN_VALUATION_SCORE_FOR_OPPORTUNITY 必须在 0 到 45 之间，"
             f"当前值: {MIN_VALUATION_SCORE_FOR_OPPORTUNITY}"
         )
     if OPPORTUNITY_ALERT_COOLDOWN_MINUTES < 0:
@@ -327,9 +322,11 @@ def log_config():
         f"ETF持仓缓存: {ETF_HOLDINGS_CACHE_DAYS}天"
     )
     logger.info(
-        f"估值字段: {CSI_DIVIDEND_YIELD_FIELD}，评分模型: {SCORING_MODEL}，"
-        f"宽基基准: {BROAD_MARKET_SYMBOL}，机会告警阈值: {OPPORTUNITY_ALERT_THRESHOLD}"
+        f"估值字段: {CSI_DIVIDEND_YIELD_FIELD}，评分模型: 6因子正交模型，"
+        f"机会告警阈值: {OPPORTUNITY_ALERT_THRESHOLD}"
     )
+    if _LEGACY_SCORING_MODEL_ENV == 'v1':
+        logger.info("检测到 SCORING_MODEL=v1：V1 模型已下线，统一使用 6 因子正交评分模型。")
     logger.info(
         f"估值过期上限: {VALUATION_STALE_MAX_TRADING_DAYS}个交易日，"
         f"分位样本: {VALUATION_PERCENTILE_MIN_OBS}，"

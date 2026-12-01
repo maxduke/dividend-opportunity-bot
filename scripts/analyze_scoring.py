@@ -52,25 +52,18 @@ from src.metrics import (
     calculate_relative_strength_60d,
     classify_crowding_level,
     classify_opportunity_level,
-    classify_opportunity_level_v2,
-    score_crowding_v2,
+    score_crowding,
     score_dividend_bond_spread,
     score_dividend_yield,
-    score_dividend_yield_v2,
-    score_drawdown,
     score_ma200,
-    score_ma200_v2,
-    score_pb_v2,
-    score_rsi,
-    score_rsi14_v2,
-    score_spread_or_ratio_v2,
+    score_pb,
+    score_rsi14,
     total_score,
 )
 from src.presets import get_asset_preset
 from src.scoring_config import (
     OPPORTUNITY_LEVELS,
     SMART_DCA_MULTIPLIERS,
-    V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
 )
 from src.utils import get_sina_symbol
 
@@ -78,23 +71,8 @@ HORIZONS = (21, 63, 126, 252)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 PRICE_ADJUSTMENTS = ("hfq", "qfq")
 PRICE_SOURCES = ("etf", "nav", "auto")
-MODEL_CHOICES = ("v1", "v2", "compare")
 SMART_DCA_WEIGHTS = SMART_DCA_MULTIPLIERS
 COMPONENT_COLUMNS = (
-    "dividend_yield_score",
-    "spread_score",
-    "ma200_score",
-    "drawdown_score",
-    "rsi_score",
-)
-COMPONENT_MAXIMUMS = {
-    "dividend_yield_score": 30,
-    "spread_score": 20,
-    "ma200_score": 20,
-    "drawdown_score": 10,
-    "rsi_score": 20,
-}
-V2_COMPONENT_COLUMNS = (
     "dividend_yield_score",
     "spread_score",
     "pb_score",
@@ -102,7 +80,7 @@ V2_COMPONENT_COLUMNS = (
     "rsi14_score",
     "crowding_subscore",
 )
-V2_COMPONENT_MAXIMUMS = {
+COMPONENT_MAXIMUMS = {
     "dividend_yield_score": 20,
     "spread_score": 15,
     "pb_score": 10,
@@ -279,6 +257,7 @@ def _classify_level(
     valuation_score: float,
     stale_valuation: bool,
     scoring_mode: str,
+    crowding_ratio: Optional[float] = None,
 ) -> str:
     return classify_opportunity_level(
         score,
@@ -287,6 +266,7 @@ def _classify_level(
         stale_valuation=stale_valuation,
         min_valuation_score=MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
         scoring_mode=scoring_mode,
+        crowding_ratio=crowding_ratio,
     )
 
 
@@ -336,14 +316,12 @@ def replay_scores(
     minimum_span_years: float = float(getattr(runtime_config, "VALUATION_PERCENTILE_MIN_SPAN_YEARS", 2.0)),
     lookback_years: int = VALUATION_PERCENTILE_LOOKBACK_YEARS,
     stale_max_trading_days: int = int(getattr(runtime_config, "VALUATION_STALE_MAX_TRADING_DAYS", 3)),
-    scoring_model: str = "v1",
     market_prices: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """Calculate one score per price date with no look-ahead data access."""
     price_rows = _normalise_price_frame(prices)
     valuation_rows = _normalise_valuations(valuations)
     bond_rows = _normalise_bonds(bonds)
-    active_model = str(scoring_model or "v1").strip().lower()
     field = "dividend_yield1" if CSI_DIVIDEND_YIELD_FIELD == "股息率1" else "dividend_yield2"
     price_dates = price_rows["date"].tolist()
     n_prices = len(price_rows)
@@ -351,7 +329,6 @@ def replay_scores(
         empty = pd.DataFrame()
         empty.attrs["valuation_percentile_min_obs"] = minimum_observations
         empty.attrs["valuation_percentile_min_span_years"] = minimum_span_years
-        empty.attrs["scoring_model"] = active_model
         return empty
 
     close_series = price_rows["close"].astype(float)
@@ -527,54 +504,25 @@ def replay_scores(
         sessions = (index + 1) - bisect_right(price_dates, valuation_date)
         stale = sessions > stale_max_trading_days
 
-        if active_model == "v2":
-            dividend_yield_score = score_dividend_yield_v2(dividend_yield, dy_percentile)
-            spread_score = score_spread_or_ratio_v2(spread, ratio, spread_percentile)
-            pb_score = score_pb_v2(pb, pb_percentile)
-            ma200_score = score_ma200_v2(ma_deviation)
-            drawdown_score = 0.0
-            ma60_score = 0.0
-            rsi14_score = score_rsi14_v2(rsi14)
-            rsi_score = 0.0
-            crowding_subscore = score_crowding_v2(crowding_ratio)
-            rs60_score = 0.0
-            valuation_score = total_score(dividend_yield_score, spread_score, pb_score)
-            long_term_score = ma200_score
-            tactical_score = rsi14_score
-            crowding_score = crowding_subscore
-            score = total_score(valuation_score, long_term_score, tactical_score, crowding_score)
-            level = classify_opportunity_level_v2(
-                score,
-                valuation_available=valuation_available,
-                valuation_score=valuation_score,
-                stale_valuation=stale,
-                min_valuation_score=V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
-                scoring_mode=scoring_mode,
-                crowding_ratio=crowding_ratio,
-            )
-        else:
-            dividend_yield_score = score_dividend_yield(dividend_yield, dy_percentile)
-            spread_score = score_dividend_bond_spread(spread, spread_percentile)
-            pb_score = 0.0
-            ma200_score = score_ma200(ma_deviation)
-            drawdown_score = score_drawdown(drawdown)
-            ma60_score = 0.0
-            rsi14_score = 0.0
-            rsi_score = score_rsi(rsi)
-            crowding_subscore = 0.0
-            rs60_score = 0.0
-            valuation_score = total_score(dividend_yield_score, spread_score)
-            long_term_score = total_score(ma200_score, drawdown_score)
-            tactical_score = total_score(rsi_score)
-            crowding_score = 0.0
-            score = total_score(valuation_score, long_term_score, tactical_score)
-            level = _classify_level(
-                score,
-                valuation_available=valuation_available,
-                valuation_score=valuation_score,
-                stale_valuation=stale,
-                scoring_mode=scoring_mode,
-            )
+        dividend_yield_score = score_dividend_yield(dividend_yield, dy_percentile)
+        spread_score = score_dividend_bond_spread(spread, ratio, spread_percentile)
+        pb_score = score_pb(pb, pb_percentile)
+        ma200_score = score_ma200(ma_deviation)
+        rsi14_score = score_rsi14(rsi14)
+        crowding_subscore = score_crowding(crowding_ratio)
+        valuation_score = total_score(dividend_yield_score, spread_score, pb_score)
+        long_term_score = ma200_score
+        tactical_score = rsi14_score
+        crowding_score = crowding_subscore
+        score = total_score(valuation_score, long_term_score, tactical_score, crowding_score)
+        level = _classify_level(
+            score,
+            valuation_available=valuation_available,
+            valuation_score=valuation_score,
+            stale_valuation=stale,
+            scoring_mode=scoring_mode,
+            crowding_ratio=crowding_ratio,
+        )
 
         output.append(
             {
@@ -597,12 +545,8 @@ def replay_scores(
                 "spread_score": spread_score,
                 "pb_score": pb_score,
                 "ma200_score": ma200_score,
-                "drawdown_score": drawdown_score,
-                "ma60_score": ma60_score,
                 "rsi14_score": rsi14_score,
-                "rsi_score": rsi_score,
                 "crowding_subscore": crowding_subscore,
-                "rs60_score": rs60_score,
                 "valuation_score": valuation_score,
                 "long_term_score": long_term_score,
                 "tactical_score": tactical_score,
@@ -611,7 +555,6 @@ def replay_scores(
                 "score": score,
                 "level": level,
                 "scoring_mode": scoring_mode,
-                "scoring_model": active_model,
                 "stale_valuation": stale,
                 "ma200_deviation": ma_deviation,
                 "ma60_deviation": ma60_deviation,
@@ -627,7 +570,6 @@ def replay_scores(
     result = pd.DataFrame(output)
     result.attrs["valuation_percentile_min_obs"] = minimum_observations
     result.attrs["valuation_percentile_min_span_years"] = minimum_span_years
-    result.attrs["scoring_model"] = active_model
     if result.empty:
         return result
     result = result.sort_values("date").reset_index(drop=True)
@@ -884,8 +826,7 @@ def _spearman(series_a: pd.Series, series_b: pd.Series) -> float:
 
 
 def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
-    model_name = str(result.attrs.get("scoring_model", "v1")).upper()
-    print(f"Replay technical price basis: {price_adjust.upper()} (model={model_name})")
+    print(f"Replay technical price basis: {price_adjust.upper()} (6-factor orthogonal model)")
     if price_adjust == "qfq":
         print("WARNING: qfq historical prices are restated after corporate actions")
     if result.empty:
@@ -895,7 +836,7 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
         for mode in ("PERCENTILE", "MIXED", "ABSOLUTE_FALLBACK", "NONE"):
             print(f"{mode:<18} {0:>6}")
         print("WARNING: no mature PERCENTILE observations are available.")
-        print("Do not use this replay to tune V1 weights or thresholds yet.")
+        print("Do not use this replay to tune weights or thresholds yet.")
         print(
             "Available valuation history does not satisfy the configured maturity rules: "
             f">= {VALUATION_PERCENTILE_MIN_OBS} observations and "
@@ -925,7 +866,7 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
             float(getattr(runtime_config, "VALUATION_PERCENTILE_MIN_SPAN_YEARS", 2.0)),
         )
         print("WARNING: no mature PERCENTILE observations are available.")
-        print("Do not use this replay to tune V1 weights or thresholds yet.")
+        print("Do not use this replay to tune weights or thresholds yet.")
         print(
             "Available valuation/spread history does not satisfy the configured maturity rules: "
             f">= {minimum_observations} observations and "
@@ -936,9 +877,8 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
         print(f"{label:<7} {result['score'].quantile(quantile):.2f}")
     print(f"{'max':<7} {result['score'].max():.2f}")
 
-    is_v2 = model_name == "V2" and all(c in result.columns for c in V2_COMPONENT_COLUMNS)
-    comp_columns = list(V2_COMPONENT_COLUMNS if is_v2 else COMPONENT_COLUMNS)
-    comp_maximums = V2_COMPONENT_MAXIMUMS if is_v2 else COMPONENT_MAXIMUMS
+    comp_columns = [c for c in COMPONENT_COLUMNS if c in result.columns]
+    comp_maximums = COMPONENT_MAXIMUMS
 
     print("\nComponent correlations (Pearson / Spearman):")
     pearson = result[comp_columns].corr(method="pearson")
@@ -949,10 +889,12 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
     print(spearman.to_string(float_format=lambda value: f"{value:.3f}"))
     pairs = (
         ("DY score", "dividend_yield_score", "Spread score", "spread_score"),
-        ("MA score", "ma200_score", "Drawdown score", "drawdown_score"),
-        ("Long-Term score", "long_term_score", "RSI score", "rsi_score"),
+        ("MA200 score", "ma200_score", "RSI14 score", "rsi14_score"),
+        ("Long-Term score", "long_term_score", "Crowding score", "crowding_score"),
     )
     for left_label, left, right_label, right in pairs:
+        if left not in result.columns or right not in result.columns:
+            continue
         pair = result[[left, right]].dropna()
         if len(pair) < 2 or pair[left].nunique() < 2 or pair[right].nunique() < 2:
             pearson_value = spearman_value = float("nan")
@@ -1030,32 +972,8 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
         )
 
 
-def print_comparison_report(v1_result: pd.DataFrame, v2_result: pd.DataFrame) -> None:
-    print("\n================ V1 vs V2 Empirical Comparison ================")
-    for name, res in (("V1", v1_result), ("V2", v2_result)):
-        if res.empty:
-            print(f"{name}: no observations")
-            continue
-        ics = [_spearman(res["total_score"], res[f"forward_{h}d"]) for h in HORIZONS]
-        ic_str = " ".join(f"+{h}d={v:.3f}" if pd.notna(v) else f"+{h}d=N/A" for h, v in zip(HORIZONS, ics))
-        dca = simulate_smart_dca(res)
-        dca_str = (
-            f"SmartReturn={dca['smart_return_pct']:.2f}% (vs Fixed {dca['fixed_return_pct']:.2f}%, "
-            f"Excess={dca['excess_return_pct']:+.2f}pp, CostDisc={dca['cost_discount_pct']:+.2f}%)"
-            if dca
-            else "SmartDCA=N/A"
-        )
-        print(f"{name}: N={len(res)} | TotalScore IC: {ic_str}")
-        print(f"    {dca_str}")
-        high = res[res["level"].isin(["MODERATE", "STRONG", "RARE"])]
-        if not high.empty:
-            med_252 = high["forward_252d"].dropna().median() * 100 if high["forward_252d"].notna().any() else float("nan")
-            pos_252 = high["forward_252d"].dropna().gt(0).mean() * 100 if high["forward_252d"].notna().any() else float("nan")
-            print(f"    High-level (>=MODERATE) N={len(high)} ({len(high)/len(res)*100:.1f}%): +252d median={med_252:.2f}%, positive={pos_252:.1f}%")
-
-
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Replay Dividend Opportunity scoring (V1/V2)")
+    parser = argparse.ArgumentParser(description="Replay Dividend Opportunity scoring (6-factor model)")
     parser.add_argument("--asset", required=True, help="ETF/asset code, e.g. 515180 or 008163")
     parser.add_argument("--benchmark", required=True, help="Benchmark code, e.g. 000922 or SPCLLHCP")
     parser.add_argument("--start", type=_parse_cli_date)
@@ -1073,15 +991,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="price history source: etf (default), nav (cumulative NAV + Sina volume), or auto",
     )
     parser.add_argument(
-        "--model",
-        choices=MODEL_CHOICES,
-        default="v1",
-        help="scoring model to replay: v1 (default), v2, or compare",
-    )
-    parser.add_argument(
         "--include-market",
         action="store_true",
-        help="fetch free Sina CSI 300 history for relative strength calculation",
+        help="fetch free Sina CSI 300 history for factor IC audit",
     )
     parser.add_argument(
         "--danjuan-code",
@@ -1149,17 +1061,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             # Weekly Danjuan observations (~52/year): adapt obs maturity for research mode.
             replay_kwargs["minimum_observations"] = 104
 
-        if args.model == "compare":
-            v1_result = replay_scores(prices, valuation_rows, bond_rows, scoring_model="v1", **replay_kwargs)
-            v2_result = replay_scores(prices, valuation_rows, bond_rows, scoring_model="v2", **replay_kwargs)
-            print_report(v1_result, args.price_adjust)
-            print("\n" + "-" * 60)
-            print_report(v2_result, args.price_adjust)
-            print_comparison_report(v1_result, v2_result)
-            result = v2_result
-        else:
-            result = replay_scores(prices, valuation_rows, bond_rows, scoring_model=args.model, **replay_kwargs)
-            print_report(result, args.price_adjust)
+        result = replay_scores(prices, valuation_rows, bond_rows, **replay_kwargs)
+        print_report(result, args.price_adjust)
 
         if args.csv:
             result.to_csv(args.csv, index=False)

@@ -9,28 +9,23 @@ from typing import Iterable, Optional, Sequence
 import pandas as pd
 
 from .scoring_config import (
+    CROWDING_BUCKETS,
     CROWDING_ELEVATED_THRESHOLD,
     CROWDING_LOW_THRESHOLD,
     CROWDING_OVERHEAT_THRESHOLD,
+    DEFAULT_MIN_VALUATION_SCORE,
     DIVIDEND_YIELD_BUCKETS,
-    DRAWDOWN_BUCKETS,
     HIGH_RISK_DY_PERCENTILE_MAX,
     HIGH_RISK_MA200_DEVIATION_MIN,
     HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX,
     HIGH_RISK_VALUATION_SCORE_MAX,
     MA200_BUCKETS,
     OPPORTUNITY_LEVELS,
-    RSI_BUCKETS,
+    PB_BUCKETS,
+    RATIO_BUCKETS,
+    RSI14_BUCKETS,
     SMART_DCA_MULTIPLIERS,
     SPREAD_BUCKETS,
-    V2_CROWDING_BUCKETS,
-    V2_DIVIDEND_YIELD_BUCKETS,
-    V2_MA200_BUCKETS,
-    V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
-    V2_PB_BUCKETS,
-    V2_RATIO_BUCKETS,
-    V2_RSI14_BUCKETS,
-    V2_SPREAD_BUCKETS,
 )
 
 
@@ -134,65 +129,99 @@ def calculate_percentile(current: Optional[float], history: Iterable[float]) -> 
     return max(0.0, min(1.0, (less + (equal + 1) / 2) / len(values)))
 
 
-def score_dividend_yield(value: Optional[float], percentile: Optional[float] = None) -> float:
-    if value is None:
-        return 0.0
-    if percentile is not None:
-        return _clamp_score(float(percentile) * 30, 30)
-    return _clamp_score(_bucket_score(value, DIVIDEND_YIELD_BUCKETS, 30), 30)
-
-
-def score_dividend_bond_spread(value: Optional[float], percentile: Optional[float] = None) -> float:
-    if value is None:
-        return 0.0
-    if percentile is not None:
-        return _clamp_score(float(percentile) * 20, 20)
-    return _clamp_score(_bucket_score(value, SPREAD_BUCKETS, 20), 20)
-
-
-def score_ma200(deviation: Optional[float]) -> float:
-    if deviation is None:
-        return 0.0
+def _finite_float(value: Optional[float]) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        value = float(deviation)
+        number = float(value)
     except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _descending_bucket_score(
+    value: Optional[float],
+    buckets: Sequence[tuple[float, float]],
+    maximum: float,
+) -> float:
+    number = _finite_float(value)
+    if number is None:
         return 0.0
-    if not math.isfinite(value):
+    for boundary, score in buckets:
+        if number >= boundary:
+            return float(score)
+    return float(maximum)
+
+
+def _operator_bucket_score(
+    value: Optional[float],
+    buckets: Sequence[tuple[str, float, float]],
+) -> float:
+    number = _finite_float(value)
+    if number is None:
         return 0.0
-    for operator, boundary, score in MA200_BUCKETS:
-        if (operator == ">" and value > boundary) or (operator == ">=" and value >= boundary):
+    for operator, boundary, score in buckets:
+        if (operator == ">" and number > boundary) or (operator == ">=" and number >= boundary):
             return float(score)
     return 0.0
 
 
-def score_drawdown(drawdown: Optional[float]) -> float:
-    return _clamp_score(_bucket_score(drawdown, DRAWDOWN_BUCKETS, 10), 10)
+def score_dividend_yield(value: Optional[float], percentile: Optional[float] = None) -> float:
+    if _finite_float(value) is None:
+        return 0.0
+    if percentile is not None:
+        return _clamp_score(float(percentile) * 20, 20)
+    return _clamp_score(_bucket_score(value, DIVIDEND_YIELD_BUCKETS, 20), 20)
 
 
-def score_rsi(rsi: Optional[float]) -> float:
-    if rsi is None:
+def score_dividend_bond_spread(
+    spread: Optional[float],
+    ratio: Optional[float] = None,
+    spread_percentile: Optional[float] = None,
+) -> float:
+    if _finite_float(spread) is None and _finite_float(ratio) is None:
         return 0.0
-    try:
-        value = float(rsi)
-    except (TypeError, ValueError):
+    if spread_percentile is not None:
+        return _clamp_score(float(spread_percentile) * 15, 15)
+    spread_pts = _bucket_score(spread, SPREAD_BUCKETS, 15) if spread is not None else 0.0
+    ratio_pts = _bucket_score(ratio, RATIO_BUCKETS, 15) if ratio is not None else 0.0
+    return _clamp_score(max(spread_pts, ratio_pts), 15)
+
+
+def score_pb(pb: Optional[float], pb_percentile: Optional[float] = None) -> float:
+    pb_val = _finite_float(pb)
+    if pb_val is None or pb_val <= 0:
         return 0.0
-    if not math.isfinite(value):
+    if pb_percentile is not None:
+        return _clamp_score((1.0 - float(pb_percentile)) * 10, 10)
+    return _clamp_score(_descending_bucket_score(pb_val, PB_BUCKETS, 10), 10)
+
+
+def score_ma200(deviation: Optional[float]) -> float:
+    return _clamp_score(_operator_bucket_score(deviation, MA200_BUCKETS), 25)
+
+
+def score_rsi14(rsi14: Optional[float]) -> float:
+    return _clamp_score(_descending_bucket_score(rsi14, RSI14_BUCKETS, 20), 20)
+
+
+def score_crowding(crowding_ratio: Optional[float]) -> float:
+    value = _finite_float(crowding_ratio)
+    if value is None or value <= 0:
         return 0.0
-    for boundary, score in RSI_BUCKETS:
-        if value >= boundary:
-            return float(score)
-    return 20.0
+    return _clamp_score(_descending_bucket_score(value, CROWDING_BUCKETS, 10), 10)
 
 
 def classify_opportunity_level(
-    total_score: float,
+    total_score_value: float,
     valuation_available: bool = True,
-    valuation_score: float = 50,
+    valuation_score: float = 45,
     stale_valuation: bool = False,
-    min_valuation_score: float = 20,
+    min_valuation_score: float = DEFAULT_MIN_VALUATION_SCORE,
     scoring_mode: str = "PERCENTILE",
+    crowding_ratio: Optional[float] = None,
 ) -> str:
-    score = _clamp_score(total_score, 100)
+    score = _clamp_score(total_score_value, 100)
     level = "NEUTRAL"
     for boundary, candidate, _ in OPPORTUNITY_LEVELS:
         if score >= boundary:
@@ -203,7 +232,14 @@ def classify_opportunity_level(
     if scoring_mode == "NONE" and level in {"MODERATE", "STRONG", "RARE"}:
         return "WATCH"
     if scoring_mode in {"MIXED", "ABSOLUTE_FALLBACK"} and level == "RARE":
-        return "STRONG"
+        level = "STRONG"
+    if (
+        crowding_ratio is not None
+        and math.isfinite(crowding_ratio)
+        and crowding_ratio >= CROWDING_OVERHEAT_THRESHOLD
+        and level in {"STRONG", "RARE"}
+    ):
+        return "MODERATE"
     return level
 
 
@@ -230,44 +266,7 @@ def total_score(*scores: Optional[float]) -> float:
     return _clamp_score(sum(values), 100)
 
 
-# --- V2 enhanced metrics and scoring functions ---
-
-def _descending_bucket_score(
-    value: Optional[float],
-    buckets: Sequence[tuple[float, float]],
-    maximum: float,
-) -> float:
-    if value is None:
-        return 0.0
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(number):
-        return 0.0
-    for boundary, score in buckets:
-        if number >= boundary:
-            return float(score)
-    return float(maximum)
-
-
-def _operator_bucket_score(
-    value: Optional[float],
-    buckets: Sequence[tuple[str, float, float]],
-) -> float:
-    if value is None:
-        return 0.0
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(number):
-        return 0.0
-    for operator, boundary, score in buckets:
-        if (operator == ">" and number > boundary) or (operator == ">=" and number >= boundary):
-            return float(score)
-    return 0.0
-
+# --- Auxiliary diagnostic & crowding metrics ---
 
 def calculate_ma(closes: Iterable[float], window: int) -> Optional[float]:
     if window <= 0:
@@ -371,100 +370,6 @@ def calculate_relative_strength_60d(
         return None
     result = (a_now / a_prev - 1.0) - (m_now / m_prev - 1.0)
     return float(result) if math.isfinite(result) else None
-
-
-def score_dividend_yield_v2(value: Optional[float], percentile: Optional[float] = None) -> float:
-    if value is None:
-        return 0.0
-    if percentile is not None:
-        return _clamp_score(float(percentile) * 20, 20)
-    return _clamp_score(_bucket_score(value, V2_DIVIDEND_YIELD_BUCKETS, 20), 20)
-
-
-def score_spread_or_ratio_v2(
-    spread: Optional[float],
-    ratio: Optional[float] = None,
-    spread_percentile: Optional[float] = None,
-) -> float:
-    if spread is None and ratio is None:
-        return 0.0
-    if spread_percentile is not None:
-        return _clamp_score(float(spread_percentile) * 15, 15)
-    spread_pts = _bucket_score(spread, V2_SPREAD_BUCKETS, 15) if spread is not None else 0.0
-    ratio_pts = _bucket_score(ratio, V2_RATIO_BUCKETS, 15) if ratio is not None else 0.0
-    return _clamp_score(max(spread_pts, ratio_pts), 15)
-
-
-def score_pb_v2(pb: Optional[float], pb_percentile: Optional[float] = None) -> float:
-    if pb is None:
-        return 0.0
-    try:
-        pb_val = float(pb)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(pb_val) or pb_val <= 0:
-        return 0.0
-    if pb_percentile is not None:
-        return _clamp_score((1.0 - float(pb_percentile)) * 10, 10)
-    return _clamp_score(_descending_bucket_score(pb_val, V2_PB_BUCKETS, 10), 10)
-
-
-def score_ma200_v2(deviation: Optional[float]) -> float:
-    return _clamp_score(_operator_bucket_score(deviation, V2_MA200_BUCKETS), 25)
-
-
-def score_rsi14_v2(rsi14: Optional[float]) -> float:
-    return _clamp_score(_descending_bucket_score(rsi14, V2_RSI14_BUCKETS, 20), 20)
-
-
-def score_crowding_v2(crowding_ratio: Optional[float]) -> float:
-    if crowding_ratio is None:
-        return 0.0
-    try:
-        value = float(crowding_ratio)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(value) or value <= 0:
-        return 0.0
-    return _clamp_score(_descending_bucket_score(value, V2_CROWDING_BUCKETS, 10), 10)
-
-
-def classify_opportunity_level_v2(
-    total_score_value: float,
-    *,
-    valuation_available: bool = True,
-    valuation_score: float = 45,
-    stale_valuation: bool = False,
-    min_valuation_score: float = V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
-    scoring_mode: str = "PERCENTILE",
-    crowding_ratio: Optional[float] = None,
-) -> str:
-    level = classify_opportunity_level(
-        total_score_value,
-        valuation_available=valuation_available,
-        valuation_score=valuation_score,
-        stale_valuation=stale_valuation,
-        min_valuation_score=min_valuation_score,
-        scoring_mode=scoring_mode,
-    )
-    if (
-        crowding_ratio is not None
-        and math.isfinite(crowding_ratio)
-        and crowding_ratio >= CROWDING_OVERHEAT_THRESHOLD
-        and level in {"STRONG", "RARE"}
-    ):
-        return "MODERATE"
-    return level
-
-
-def _finite_float(value: Optional[float]) -> Optional[float]:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
 
 
 def assess_high_risk_warning(

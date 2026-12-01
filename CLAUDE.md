@@ -2,7 +2,7 @@
 
 ## 项目概述
 
-红利 Opportunity Score 监控 Telegram 机器人。Opportunity Monitor 将指数估值、资产长期价格位置和 RSI6 短期节奏组合为可解释评分；RSI6 仅是内部技术因子，不是独立的 RSI 规则产品。
+红利 Opportunity Score 监控 Telegram 机器人。Opportunity Monitor 将指数估值（股息率、股债利差/比值、PB）、长期均线位置（MA200）、RSI14 节奏和 20/120 日量比拥挤度组合为可解释评分；RSI14 仅是内部技术因子，不是独立的 RSI 规则产品。
 
 **技术栈**: Python 3.12+ / python-telegram-bot / akshare / pandas / SQLite / Docker
 
@@ -72,7 +72,7 @@ docker-compose up -d --build
 
 ## 关键业务逻辑
 
-- **RSI 算法**: 使用递归 Wilder 平滑（EWM alpha=1/N）作为 Opportunity 的 RSI6 因子，不宣称与特定平台精确一致
+- **RSI 算法**: 使用递归 Wilder 平滑（EWM alpha=1/N）作为 Opportunity 的 RSI14 因子，不宣称与特定平台精确一致
 - **复权处理**: Opportunity 技术指标始终使用前复权（qfq）价格；无法可靠转换实时价格时使用最近确认的 qfq 收盘并标记降级
 - **数据源容灾**: 东方财富请求失败后自动切换新浪；proxy 模式下优先使用免费源
 - **Opportunity 告警**: 盘中监控可选；自动告警使用精简消息，`/opcheck` 提供完整审计细节

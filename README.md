@@ -89,15 +89,13 @@ Docker 部署请保留 `.env.example` 中的 `DB_FILE=/app/data/rules.db`，确�
 | `VALUATION_CACHE_HOURS` | 同一 benchmark 的估值缓存时间。 | `12` |
 | `BOND_CACHE_HOURS` | 所有规则共享的中国十年期国债缓存时间。 | `12` |
 | `ETF_HOLDINGS_CACHE_DAYS` | 非中证基准的 ETF 持仓结构缓存天数。 | `14` |
-| `SCORING_MODEL` | 评分模型：`v1`（经典）或 `v2`（多维增强，含 PB/拥挤度/相对强弱）。 | `v1` |
-| `BROAD_MARKET_SYMBOL` | 计算 60 日相对强弱的宽基指数代码（免费新浪源）。 | `sh000300` |
 | `VALUATION_STALE_MAX_TRADING_DAYS` | 估值日期超过该交易日数后降级为 WATCH。 | `3` |
 | `VALUATION_PERCENTILE_MIN_OBS` | 启用历史估值分位所需的最少样本数。 | `252` |
 | `VALUATION_PERCENTILE_MIN_SPAN_YEARS` | 启用成熟历史估值分位所需的最短实际历史跨度（年）。 | `2.0` |
 | `VALUATION_PERCENTILE_LOOKBACK_YEARS` | 估值分位回看年数。 | `5` |
 | `CSI_DIVIDEND_YIELD_FIELD` | 评分使用 `股息率1` 或 `股息率2`。 | `股息率2` |
 | `OPPORTUNITY_ALERT_THRESHOLD` | `/addop` 未指定阈值时使用的告警阈值。 | `60` |
-| `MIN_VALUATION_SCORE_FOR_OPPORTUNITY` | 达到 MODERATE 及以上所需的估值最低分。 | `20` |
+| `MIN_VALUATION_SCORE_FOR_OPPORTUNITY` | 达到 MODERATE 及以上所需的估值最低分。 | `18` |
 | `OPPORTUNITY_ALERT_COOLDOWN_MINUTES` | 普通机会告警冷却时间。 | `240` |
 | `OPPORTUNITY_MAX_ALERTS_PER_DAY` | 每条机会规则每日普通告警上限；等级升级可覆盖。 | `1` |
 
@@ -109,22 +107,24 @@ Docker 部署请保留 `.env.example` 中的 `DB_FILE=/app/data/rules.db`，确�
 
 盘中等级升级仅在超过当天已通知的最高等级时才能突破普通告警限制；回落后重返已通知等级不会重复发送升级告警。当天最高等级从持久化告警快照读取，重启后仍有效。
 
-Opportunity Score 提供两套可回测评分模型（通过 `SCORING_MODEL=v1|v2` 切换）：
-- **V1（默认经典）**：估值 50 分（股息率 30、股息率 - 国债利差 20）、长期价格位置 30 分（MA200 20、52 周回撤 10）、战术时机 20 分（RSI6 20）。
-- **V2（多维增强）**：6 因子正交精简模型——估值 45 分（股息率 20、利差/国债比值 15、PB 估值 10）、长期价格位置 25 分（MA200 偏离 25）、战术时机 20 分（RSI14 20）、拥挤风控 10 分（20/120 日量比拥挤度 10）。当交易拥挤度 `>= 1.60x`（拥挤过热）时，V2 会将 `STRONG`/`RARE` 封顶降级为 `MODERATE`；并展示相对上次快照的评分变化归因。
+Opportunity Score 采用实证校验的 **6 因子正交评分模型**（总分 100）：
+- **估值（45 分）**：股息率 20、股息率—国债利差 / 比值 15、PB 估值 10。
+- **长期（25 分）**：MA200 偏离 25。
+- **战术（20 分）**：RSI14 20。
+- **拥挤风控（10 分）**：20/120 日成交额量比拥挤度 10。当交易拥挤度 `>= 1.60x`（拥挤过热）时，最高机会等级封顶降级为 `MODERATE`；并展示相对上次快照的评分变化归因。
 - **每日简报优先级速览与高位风险提示**：每日 14:50 简报顶部按评分从高到低展示优先级排序与 Smart DCA 参考定投倍数（`0.5x` ~ `3x`）；当处于低估值（估值分 `<= 10` 或股息率分位 `< 15%`）或均线高偏离（`MA200 >= +10%`）叠加拥挤过热（`>= 1.60x`），或低估高偏离总分 `< 25` 时，自动提示暂停定投、注意回撤或评估分批止盈。
 
-可使用历史回放脚本对 V1 / V2 及分档智能定投（Smart DCA）进行实证对比，或通过 CSV 脚本导入理杏仁等历史估值解锁 5 年分位：
+可使用历史回放脚本对 6 因子评分及分档智能定投（Smart DCA）进行实证检验，或通过 CSV 脚本导入理杏仁等历史估值解锁 5 年分位：
 
 ```bash
 python scripts/analyze_scoring.py --asset 515180 --benchmark 000922 --db /app/data/rules.db
-python scripts/analyze_scoring.py --asset 515180 --benchmark 000922 --danjuan-code SH000922 --price-source nav --include-market --model compare
+python scripts/analyze_scoring.py --asset 515180 --benchmark 000922 --danjuan-code SH000922 --price-source nav
 python scripts/import_valuation_csv.py --csv history.csv --benchmark SPCLLHCP --db /app/data/rules.db
 ```
 
 回放从数据库已有的 CSI 估值和 CN10Y 历史起步，默认只获取适合历史研究且价格基准稳定的 `hfq` 日线；`--price-adjust qfq` 可用于和运行时对照诊断，但 qfq 会在后续公司行动后重述历史价格。回放只输出分数分布、相关性和 forward-return 描述，不会修改运行时权重。
 
-Opportunity 监控始终使用前复权（`qfq`）价格。原始价格仅可用于展示或数据源诊断，不参与 MA200、52 周回撤或 RSI6 评分。
+Opportunity 监控始终使用前复权（`qfq`）价格。原始价格仅可用于展示或数据源诊断，不参与 MA200、RSI14 或拥挤度评分。
 
 ### 可选的东方财富代理
 
