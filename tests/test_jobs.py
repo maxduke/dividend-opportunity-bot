@@ -680,3 +680,71 @@ def test_daily_briefing_fetches_deduplicated_pricing_proxy_codes(monkeypatch, mo
     assert all(q is not None for _, q in eval_calls)
     briefing_text = send_msg.await_args.kwargs["text"]
     assert "[代理 515450]" in briefing_text
+
+
+def test_daily_briefing_orders_priority_overview_and_shows_dca_and_risk(monkeypatch, mock_calendar_preload):
+    from src import jobs
+    from src.config import HIGH_RISK_WARNING_LABELS
+    from src.opportunity import OpportunitySnapshot
+
+    now = datetime.fromisoformat("2026-12-01T14:50:00+08:00")
+    monkeypatch.setattr(jobs, "datetime", SimpleNamespace(now=lambda tz=None: now))
+    monkeypatch.setattr(jobs, "is_trading_day", lambda *a: True)
+    monkeypatch.setattr(jobs, "calendar_covers", lambda *a: True)
+
+    rules = [
+        {"id": 1, "user_id": 9, "asset_code": "515180", "asset_name": "中证红利ETF", "pricing_asset_code": None, "benchmark_code": "000922"},
+        {"id": 2, "user_id": 9, "asset_code": "008163", "asset_name": "南方标普红利低波50ETF联接A", "pricing_asset_code": "515450", "benchmark_code": "SPCLLHCP"},
+        {"id": 3, "user_id": 9, "asset_code": "515100", "asset_name": "红利低波100ETF", "pricing_asset_code": None, "benchmark_code": "930955"},
+    ]
+
+    def fake_db_execute(query, *args, **kwargs):
+        if "FROM whitelist" in query:
+            return [{"user_id": 9}]
+        if "FROM opportunity_rules" in query:
+            return rules
+        return []
+
+    snapshots_by_id = {
+        1: OpportunitySnapshot(
+            1, "515180", "中证红利ETF", "000922", "中证红利", now.isoformat(),
+            valuation_score=8, ma200_deviation=0.14, crowding_ratio=1.72, crowding_level="OVERHEATED",
+            total_score=16, level="NEUTRAL", scoring_model="v2", scoring_mode="PERCENTILE",
+            technical_price_basis="qfq_realtime",
+        ),
+        2: OpportunitySnapshot(
+            2, "008163", "南方标普红利低波50ETF联接A", "SPCLLHCP", "标普红利低波50", now.isoformat(),
+            valuation_score=32, total_score=68, level="MODERATE", scoring_model="v2",
+            scoring_mode="PERCENTILE", technical_price_basis="qfq_realtime", pricing_asset_code="515450",
+        ),
+        3: OpportunitySnapshot(
+            3, "515100", "红利低波100ETF", "930955", "红利低波100", now.isoformat(),
+            valuation_score=24, total_score=50, level="WATCH", scoring_model="v2",
+            scoring_mode="PERCENTILE", technical_price_basis="qfq_realtime",
+        ),
+    }
+
+    async def fake_eval(rule, context, **kwargs):
+        return snapshots_by_id[rule["id"]]
+
+    send_msg = AsyncMock()
+    monkeypatch.setattr(jobs, "db_execute", fake_db_execute)
+    monkeypatch.setattr(jobs, "rule_is_current", lambda r: True)
+    monkeypatch.setattr(jobs, "_fetch_all_realtime_quotes", AsyncMock(return_value=({"515180": object(), "515450": object(), "515100": object()}, True)))
+    monkeypatch.setattr(jobs, "_load_opportunity_history", AsyncMock(return_value={}))
+    monkeypatch.setattr(jobs, "evaluate_opportunity", fake_eval)
+    monkeypatch.setattr(jobs, "save_opportunity_snapshot", Mock())
+    monkeypatch.setattr(jobs, "record_rule_evaluation", Mock())
+
+    ctx = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send_msg))
+    asyncio.run(jobs._daily_briefing_job(ctx))
+
+    text = send_msg.await_args.kwargs["text"]
+    assert "🏆 <b>今日优先级速览</b>" in text
+    assert "参考 1.5x" in text
+    assert "参考 1x" in text
+    assert "暂停定投/评估止盈" in text
+    assert HIGH_RISK_WARNING_LABELS["OVERHEATED_HIGH"] in text
+    # Detail body should also appear in descending score order: 008163 -> 515100 -> 515180
+    detail_part = text.split("🏆 <b>今日优先级速览</b>")[1]
+    assert detail_part.index("南方标普红利低波50ETF联接A") < detail_part.index("红利低波100ETF") < detail_part.index("中证红利ETF")

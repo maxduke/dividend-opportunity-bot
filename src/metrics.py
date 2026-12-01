@@ -14,9 +14,14 @@ from .scoring_config import (
     CROWDING_OVERHEAT_THRESHOLD,
     DIVIDEND_YIELD_BUCKETS,
     DRAWDOWN_BUCKETS,
+    HIGH_RISK_DY_PERCENTILE_MAX,
+    HIGH_RISK_MA200_DEVIATION_MIN,
+    HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX,
+    HIGH_RISK_VALUATION_SCORE_MAX,
     MA200_BUCKETS,
     OPPORTUNITY_LEVELS,
     RSI_BUCKETS,
+    SMART_DCA_MULTIPLIERS,
     SPREAD_BUCKETS,
     V2_CROWDING_BUCKETS,
     V2_DIVIDEND_YIELD_BUCKETS,
@@ -450,3 +455,67 @@ def classify_opportunity_level_v2(
     ):
         return "MODERATE"
     return level
+
+
+def _finite_float(value: Optional[float]) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def assess_high_risk_warning(
+    *,
+    scoring_mode: str = "PERCENTILE",
+    technical_price_basis: str = "qfq_realtime",
+    valuation_score: Optional[float] = None,
+    dividend_yield_percentile: Optional[float] = None,
+    ma200_deviation: Optional[float] = None,
+    crowding_ratio: Optional[float] = None,
+    total_score: Optional[float] = None,
+) -> Optional[str]:
+    """Identify stretched high-valuation or high-crowding zones (no sell scoring)."""
+    if scoring_mode == "NONE" or technical_price_basis == "unavailable":
+        return None
+    val_s = _finite_float(valuation_score)
+    dy_pct = _finite_float(dividend_yield_percentile)
+    ma_dev = _finite_float(ma200_deviation)
+    crowd = _finite_float(crowding_ratio)
+    tot = _finite_float(total_score)
+
+    expensive = (
+        (val_s is not None and val_s <= HIGH_RISK_VALUATION_SCORE_MAX)
+        or (dy_pct is not None and dy_pct < HIGH_RISK_DY_PERCENTILE_MAX)
+    )
+    stretched = ma_dev is not None and ma_dev >= HIGH_RISK_MA200_DEVIATION_MIN
+    overheated = crowd is not None and crowd >= CROWDING_OVERHEAT_THRESHOLD
+
+    if overheated and (expensive or stretched):
+        return "OVERHEATED_HIGH"
+    if expensive and stretched and tot is not None and tot < HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX:
+        return "OVERVALUED_HIGH"
+    return None
+
+
+def recommend_dca_action(
+    level: Optional[str],
+    *,
+    scoring_mode: str = "PERCENTILE",
+    technical_price_basis: str = "qfq_realtime",
+    risk_warning: Optional[str] = None,
+) -> str:
+    """Map opportunity level and high-risk status to a concise DCA sizing hint."""
+    if scoring_mode == "NONE" or technical_price_basis == "unavailable":
+        return "数据降级/暂不建议"
+    if risk_warning == "OVERHEATED_HIGH":
+        return "暂停定投/评估止盈"
+    if risk_warning == "OVERVALUED_HIGH":
+        return "暂停定投/注意回撤"
+    normalized_level = level or "NEUTRAL"
+    multiplier = SMART_DCA_MULTIPLIERS.get(normalized_level, 0.5)
+    if normalized_level == "NEUTRAL":
+        return f"{multiplier:g}x/观望"
+    return f"{multiplier:g}x"

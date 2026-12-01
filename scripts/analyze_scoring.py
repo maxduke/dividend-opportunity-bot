@@ -67,7 +67,11 @@ from src.metrics import (
     total_score,
 )
 from src.presets import get_asset_preset
-from src.scoring_config import OPPORTUNITY_LEVELS, V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY
+from src.scoring_config import (
+    OPPORTUNITY_LEVELS,
+    SMART_DCA_MULTIPLIERS,
+    V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
+)
 from src.utils import get_sina_symbol
 
 HORIZONS = (21, 63, 126, 252)
@@ -75,13 +79,7 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 PRICE_ADJUSTMENTS = ("hfq", "qfq")
 PRICE_SOURCES = ("etf", "nav", "auto")
 MODEL_CHOICES = ("v1", "v2", "compare")
-SMART_DCA_WEIGHTS = {
-    "NEUTRAL": 0.5,
-    "WATCH": 1.0,
-    "MODERATE": 1.5,
-    "STRONG": 2.0,
-    "RARE": 3.0,
-}
+SMART_DCA_WEIGHTS = SMART_DCA_MULTIPLIERS
 COMPONENT_COLUMNS = (
     "dividend_yield_score",
     "spread_score",

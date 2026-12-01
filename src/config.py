@@ -183,6 +183,10 @@ CROWDING_LEVEL_LABELS = {
     'ELEVATED': '偏热',
     'OVERHEATED': '⚠️ 拥挤过热',
 }
+HIGH_RISK_WARNING_LABELS = {
+    'OVERHEATED_HIGH': '🔥 高位过热区：建议暂停定投，可评估分批止盈',
+    'OVERVALUED_HIGH': '⚠️ 高位偏贵区：建议暂停定投，注意回撤风险',
+}
 
 
 def _valid_briefing_time(value):

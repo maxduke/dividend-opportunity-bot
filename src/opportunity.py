@@ -16,6 +16,7 @@ from .config import (
     CROWDING_LEVEL_LABELS,
     CSI_DIVIDEND_YIELD_FIELD,
     DATA_QUALITY_LABELS,
+    HIGH_RISK_WARNING_LABELS,
     KEY_HIST_CACHE,
     MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
     OPPORTUNITY_ALERT_COOLDOWN_MINUTES,
@@ -47,6 +48,7 @@ from .database import db_execute
 from .market import ensure_trade_days_loaded, trading_sessions_elapsed
 from .presets import resolve_pricing_asset_code
 from .metrics import (
+    assess_high_risk_warning,
     calculate_52w_drawdown,
     calculate_52w_high,
     calculate_crowding_ratio,
@@ -61,6 +63,7 @@ from .metrics import (
     classify_opportunity_level_v2,
     is_level_upgrade,
     level_icon,
+    recommend_dca_action,
     score_crowding_v2,
     score_dividend_bond_spread,
     score_dividend_yield,
@@ -871,6 +874,70 @@ def should_send_opportunity_alert(
     return True, "level-upgrade" if upgraded else "threshold-crossing"
 
 
+def snapshot_risk_warning(snapshot: OpportunitySnapshot) -> Optional[str]:
+    return assess_high_risk_warning(
+        scoring_mode=snapshot.scoring_mode,
+        technical_price_basis=snapshot.technical_price_basis,
+        valuation_score=snapshot.valuation_score,
+        dividend_yield_percentile=snapshot.dividend_yield_percentile,
+        ma200_deviation=snapshot.ma200_deviation,
+        crowding_ratio=snapshot.crowding_ratio,
+        total_score=snapshot.total_score,
+    )
+
+
+def snapshot_dca_action(snapshot: OpportunitySnapshot) -> str:
+    return recommend_dca_action(
+        snapshot.level,
+        scoring_mode=snapshot.scoring_mode,
+        technical_price_basis=snapshot.technical_price_basis,
+        risk_warning=snapshot_risk_warning(snapshot),
+    )
+
+
+def sort_briefing_rules(user_rules, snapshots: dict) -> list:
+    """Sort rules for briefing: valid scores desc, degraded desc, failed last."""
+    def sort_key(rule):
+        snap = snapshots.get(rule["id"])
+        rule_id = int(rule["id"])
+        if snap is None:
+            return (2, 0.0, rule_id)
+        degraded = snap.technical_price_basis == "unavailable" or snap.scoring_mode == "NONE"
+        return (1 if degraded else 0, -float(snap.total_score or 0.0), rule_id)
+
+    return sorted(user_rules, key=sort_key)
+
+
+def format_briefing_overview(ordered_rules, snapshots: dict) -> str:
+    """Format a compact top priority summary sorted by score."""
+    if not ordered_rules:
+        return ""
+    lines = ["🏆 <b>今日优先级速览</b>"]
+    for index, rule in enumerate(ordered_rules, 1):
+        snap = snapshots.get(rule["id"])
+        if snap is None:
+            lines.append(f"{index}. ❓ <code>{html.escape(str(rule['asset_code']))}</code> 查询失败")
+            continue
+        icon = level_icon(snap.level)
+        level_label = _display_label(OPPORTUNITY_LEVEL_LABELS, snap.level)
+        dca_text = snapshot_dca_action(snap)
+        risk = snapshot_risk_warning(snap)
+        if risk == "OVERHEATED_HIGH":
+            badge = " 🔥高位过热"
+        elif risk == "OVERVALUED_HIGH":
+            badge = " ⚠️高位偏贵"
+        elif snap.crowding_level == "OVERHEATED":
+            badge = " ⚠️拥挤过热"
+        else:
+            badge = ""
+        short_name = html.escape(str(snap.asset_name or snap.asset_code)[:20])
+        lines.append(
+            f"{index}. {icon} <code>{html.escape(snap.asset_code)}</code> {short_name}"
+            f" · <b>{snap.total_score:.0f}分</b>（{html.escape(level_label)} · 参考 {html.escape(dca_text)}）{badge}"
+        )
+    return "\n".join(lines) + "\n\n"
+
+
 def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optional[str] = None) -> str:
     icon = level_icon(snapshot.level)
     safe_asset = html.escape(snapshot.asset_name)
@@ -1014,9 +1081,14 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         valuation_date_line = (
             f"指数估值：{html.escape(snapshot.valuation_date or '暂无')}（{html.escape(source_label)}）\n"
         )
+    risk = snapshot_risk_warning(snapshot)
+    risk_line = f"{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n" if risk in HIGH_RISK_WARNING_LABELS else ""
+    dca_line = f"参考定投：{html.escape(snapshot_dca_action(snapshot))}\n"
     return (
         f"{icon} <b>红利机会 · {html.escape(_display_label(OPPORTUNITY_LEVEL_LABELS, snapshot.level))}</b>\n"
         f"评分：<b>{snapshot.total_score:.0f} / 100</b>\n"
+        f"{dca_line}"
+        f"{risk_line}"
         f"{delta_line}\n"
         f"{partial_warning}"
         f"{trigger_line}"
@@ -1114,6 +1186,8 @@ def format_opportunity_alert(snapshot: OpportunitySnapshot, reason: Optional[str
             f"战术：{snapshot.tactical_score:.0f}/20\n\n"
         )
     )
+    risk = snapshot_risk_warning(snapshot)
+    risk_block = f"{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n\n" if risk in HIGH_RISK_WARNING_LABELS else ""
     return (
         f"{icon} <b>红利机会 · {_display_label(OPPORTUNITY_LEVEL_LABELS, snapshot.level)}</b> — <b>{snapshot.total_score:.0f}/100</b>\n\n"
         f"{html.escape(snapshot.asset_name)} (<code>{html.escape(snapshot.asset_code)}</code>)\n"
@@ -1126,6 +1200,7 @@ def format_opportunity_alert(snapshot: OpportunitySnapshot, reason: Optional[str
         f"价格日期：{html.escape(snapshot.technical_price_date or '暂无')}\n\n"
         f"模式：<code>{html.escape(_display_label(SCORING_MODE_LABELS, snapshot.scoring_mode))}</code>\n"
         f"数据：<code>{html.escape(_display_label(DATA_QUALITY_LABELS, snapshot.data_quality))}</code>\n\n"
+        f"{risk_block}"
         f"触发原因：{html.escape(trigger)}\n"
         f"使用 /opcheck {snapshot.rule_id} 查看完整详情。"
     )

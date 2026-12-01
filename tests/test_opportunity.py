@@ -696,3 +696,69 @@ def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_
     v1_prev = _snapshot(50, "WATCH")
     v1_prev.scoring_model = "v1"
     assert compute_score_attribution(v1_prev, snap) == (None, None)
+
+
+def test_briefing_overview_sorting_and_high_risk_warning_formatting():
+    from src.config import HIGH_RISK_WARNING_LABELS
+    from src.opportunity import (
+        format_briefing_overview,
+        snapshot_dca_action,
+        snapshot_risk_warning,
+        sort_briefing_rules,
+    )
+
+    rules = [
+        {"id": 1, "asset_code": "515100"},
+        {"id": 2, "asset_code": "008163"},
+        {"id": 3, "asset_code": "515180"},
+        {"id": 4, "asset_code": "510880"},
+    ]
+    s1 = _snapshot(16, "NEUTRAL")
+    s1.rule_id = 1
+    s1.asset_code = "515100"
+    s1.asset_name = "红利低波100"
+    s1.valuation_score = 8
+    s1.dividend_yield_percentile = 0.10
+    s1.ma200_deviation = 0.13
+    s1.crowding_ratio = 1.70
+    s1.crowding_level = "OVERHEATED"
+    s1.scoring_model = "v2"
+    s1.scoring_mode = "PERCENTILE"
+    s1.technical_price_basis = "qfq_realtime"
+
+    s2 = _snapshot(68, "MODERATE")
+    s2.rule_id = 2
+    s2.asset_code = "008163"
+    s2.asset_name = "南方标普红利低波50ETF联接A"
+    s2.scoring_model = "v2"
+    s2.scoring_mode = "PERCENTILE"
+    s2.technical_price_basis = "qfq_realtime"
+
+    s3 = _snapshot(80, "WATCH")
+    s3.rule_id = 3
+    s3.asset_code = "515180"
+    s3.asset_name = "中证红利ETF"
+    s3.scoring_mode = "PERCENTILE"
+    s3.technical_price_basis = "unavailable"  # degraded should sort after valid rules
+
+    snapshots = {1: s1, 2: s2, 3: s3}  # rule 4 failed (None)
+    ordered = sort_briefing_rules(rules, snapshots)
+    assert [r["id"] for r in ordered] == [2, 1, 3, 4]
+
+    assert snapshot_risk_warning(s1) == "OVERHEATED_HIGH"
+    assert snapshot_dca_action(s1) == "暂停定投/评估止盈"
+    assert snapshot_dca_action(s2) == "1.5x"
+    assert snapshot_dca_action(s3) == "数据降级/暂不建议"
+
+    overview = format_briefing_overview(ordered, snapshots)
+    assert "🏆 <b>今日优先级速览</b>" in overview
+    assert overview.index("008163") < overview.index("515100") < overview.index("515180") < overview.index("510880")
+    assert "68分</b>（中等机会 · 参考 1.5x）" in overview
+    assert "🔥高位过热" in overview
+    assert "暂停定投/评估止盈" in overview
+    assert "510880</code> 查询失败" in overview
+
+    detail = format_opportunity_detail(s1)
+    assert "参考定投：暂停定投/评估止盈" in detail
+    assert HIGH_RISK_WARNING_LABELS["OVERHEATED_HIGH"] in detail
+    assert HIGH_RISK_WARNING_LABELS["OVERHEATED_HIGH"] in format_opportunity_alert(s1)
