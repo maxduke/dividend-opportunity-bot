@@ -9,6 +9,7 @@ import re
 import sqlite3
 from datetime import datetime
 from functools import wraps
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -23,6 +24,8 @@ from .config import (
     ENABLE_AKSHARE_PROXY_PATCH,
     ENABLE_INTRADAY_MONITOR,
     ETF_PREFIXES,
+    KEY_BROAD_MARKET_CACHE,
+    KEY_BROAD_MARKET_FAILURE_AT,
     KEY_CACHE_DATE,
     KEY_HIST_CACHE,
     KEY_HIST_FAILURE_CACHE,
@@ -51,6 +54,7 @@ from .opportunity import (
     evaluate_opportunity,
     save_opportunity_snapshot,
 )
+from .presets import AssetPreset, get_asset_preset
 from .proxy_health import (
     POSITIVE,
     check_proxy_balance_async,
@@ -71,6 +75,7 @@ from .user_tasks import AccessRevoked, task_manager
 logger = logging.getLogger(__name__)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _CODE_RE = re.compile(r"[0-9]{6}")
+_BENCHMARK_CODE_RE = re.compile(r"^(?:[0-9]{6}|[A-Z][A-Z0-9]{4,15})$")
 _ID_RE = re.compile(r"[0-9]+")
 _MAX_SQLITE_INTEGER = 2**63 - 1
 
@@ -195,7 +200,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /briefing <code>on|off</code> - 开/关您的每日简报 (您当前: <b>{briefing_status}</b>)
 
 <b>红利机会监控</b>
-/addop <code>资产代码 估值基准代码 [最低评分]</code> - 添加机会监控
+/addop <code>资产代码 [估值基准代码] [最低评分]</code> - 添加机会监控（预设如 008163 可省略基准）
 /delop <code>ID</code> - 删除机会监控
 /oplist - 查看机会监控
 /opon <code>ID</code> / /opoff <code>ID</code> - 开关机会监控
@@ -220,21 +225,85 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_html(help_text)
 
 
-def _validate_addop_args(user_id: int, args) -> tuple[str, str, float] | str:
-    """Validate /addop arguments synchronously before allocating a background task."""
-    if len(args) not in (2, 3):
-        return "命令格式错误。\n正确格式：/addop <资产代码> <估值基准代码> [最低评分]"
-    asset_code, benchmark_code = args[:2]
-    benchmark_code = benchmark_code.upper()
+def _parse_score(raw: str) -> float | str:
+    if not str(raw).strip().isascii():
+        return "最低评分必须是数字。"
     try:
-        min_score = float(args[2]) if len(args) == 3 else OPPORTUNITY_ALERT_THRESHOLD
+        score = float(raw)
     except ValueError:
         return "最低评分必须是数字。"
-    if not math.isfinite(min_score) or not 0 <= min_score <= 100:
+    if not math.isfinite(score) or not 0 <= score <= 100:
         return "最低评分必须在 0 到 100 之间。"
-    if not (_CODE_RE.fullmatch(asset_code) and _CODE_RE.fullmatch(benchmark_code)):
-        return "资产代码和估值基准代码必须是 6 位数字。"
-    if asset_code[0] not in STOCK_PREFIXES + ETF_PREFIXES:
+    return score
+
+
+def _validate_addop_args(
+    user_id: int, args
+) -> tuple[str, str, str, float, Optional[AssetPreset]] | str:
+    """Validate /addop arguments synchronously before allocating a background task."""
+    if not 1 <= len(args) <= 3:
+        return "命令格式错误。\n正确格式：/addop <资产代码> [估值基准代码] [最低评分]"
+
+    asset_code = args[0]
+    if not _CODE_RE.fullmatch(asset_code):
+        return (
+            "资产代码必须是 6 位数字，估值基准代码必须是 6 位数字或受支持的英文代码"
+            "（如 SPCLLHCP、H30269）。"
+        )
+
+    preset = get_asset_preset(asset_code)
+    if len(args) == 1:
+        if preset is None:
+            return (
+                "命令格式错误。\n未命中预设资产，请提供估值基准代码："
+                "/addop <资产代码> <估值基准代码> [最低评分]"
+            )
+        benchmark_code = preset.benchmark_code
+        min_score = OPPORTUNITY_ALERT_THRESHOLD
+    elif len(args) == 2:
+        second = args[1]
+        second_upper = second.upper()
+        if (
+            preset is not None
+            and not _CODE_RE.fullmatch(second)
+            and not _BENCHMARK_CODE_RE.fullmatch(second_upper)
+        ):
+            parsed = _parse_score(second)
+            if isinstance(parsed, str):
+                # Reject non-ASCII codes as bad benchmark codes, keeping bad numeric scores clear.
+                if second.isascii():
+                    try:
+                        float(second)
+                        return parsed
+                    except ValueError:
+                        pass
+                return (
+                    "资产代码必须是 6 位数字，估值基准代码必须是 6 位数字或受支持的英文代码"
+                    "（如 SPCLLHCP、H30269）。"
+                )
+            benchmark_code = preset.benchmark_code
+            min_score = parsed
+        else:
+            benchmark_code = second_upper
+            if not _BENCHMARK_CODE_RE.fullmatch(benchmark_code):
+                return (
+                    "资产代码必须是 6 位数字，估值基准代码必须是 6 位数字或受支持的英文代码"
+                    "（如 SPCLLHCP、H30269）。"
+                )
+            min_score = OPPORTUNITY_ALERT_THRESHOLD
+    else:
+        benchmark_code = args[1].upper()
+        parsed = _parse_score(args[2])
+        if isinstance(parsed, str):
+            return parsed
+        if not _BENCHMARK_CODE_RE.fullmatch(benchmark_code):
+            return (
+                "资产代码必须是 6 位数字，估值基准代码必须是 6 位数字或受支持的英文代码"
+                "（如 SPCLLHCP、H30269）。"
+            )
+        min_score = parsed
+
+    if preset is None and asset_code[0] not in STOCK_PREFIXES + ETF_PREFIXES:
         return f"❌ 暂不支持资产代码 {asset_code}，仅支持股票和 ETF 历史数据源覆盖的代码。"
     if db_execute(
         """
@@ -245,7 +314,8 @@ def _validate_addop_args(user_id: int, args) -> tuple[str, str, float] | str:
         fetchone=True,
     ):
         return "❌ 相同的资产—估值基准监控规则已存在。"
-    return asset_code, benchmark_code, min_score
+    pricing_asset_code = preset.pricing_asset_code if preset else asset_code
+    return asset_code, pricing_asset_code, benchmark_code, min_score, preset
 
 
 @whitelisted_only
@@ -284,7 +354,8 @@ async def _add_opportunity_rule(update, context, args, work=None):
         if isinstance(validated, str):
             await report(validated)
             return
-        asset_code, benchmark_code, min_score = validated
+        asset_code, pricing_asset_code, benchmark_code, min_score, preset = validated
+        stored_pricing_code = pricing_asset_code if pricing_asset_code != asset_code else None
 
         if sent_message is None:
             sent_message = await update.message.reply_text(
@@ -294,30 +365,35 @@ async def _add_opportunity_rule(update, context, args, work=None):
             await work.progress("正在验证资产报价与估值基准。")
         fetch_lock = context.bot_data.setdefault("quote_fetch_lock", asyncio.Lock())
         async with fetch_lock:
-            quote = await _fetch_single_realtime_quote(asset_code)
+            quote = await _fetch_single_realtime_quote(pricing_asset_code)
             if quote is not None:
                 context.bot_data.setdefault(KEY_QUOTE_FAILURE_COUNTS, {}).pop(
-                    asset_code, None
+                    pricing_asset_code, None
                 )
                 context.bot_data.setdefault(KEY_QUOTE_FAILURE_NOTIFIED, {}).pop(
-                    asset_code, None
+                    pricing_asset_code, None
                 )
         price = quote.price if quote is not None else None
         if price is None:
-            await report(f"❌ 无法获取资产 {asset_code} 的实时价格，请确认代码正确。")
+            target_desc = (
+                f"{asset_code}（行情代理 {pricing_asset_code}）"
+                if stored_pricing_code
+                else asset_code
+            )
+            await report(f"❌ 无法获取资产 {target_desc} 的实时价格，请确认代码正确。")
             return
 
         valuation = await get_cached_valuation(benchmark_code, context.bot_data)
         if valuation is None:
             await report(
-                "❌ 该估值基准当前无法通过中证估值接口获取股息率，\n"
+                "❌ 该估值基准当前无法获取股息率估值数据，\n"
                 "因此无法创建完整的红利估值监控规则。"
             )
             return
         selected_yield = "dividend_yield1" if CSI_DIVIDEND_YIELD_FIELD == "股息率1" else "dividend_yield2"
         if valuation[selected_yield] is None:
             await report(
-                "❌ 该估值基准当前无法通过中证估值接口获取股息率，\n"
+                "❌ 该估值基准当前无法获取股息率估值数据，\n"
                 "因此无法创建完整的红利估值监控规则。"
             )
             return
@@ -329,12 +405,19 @@ async def _add_opportunity_rule(update, context, args, work=None):
         backfill_lock = context.bot_data.setdefault("bond_backfill_lock", asyncio.Lock())
         async with backfill_lock:
             await backfill_cn10y()
-        asset_name = await get_asset_name_with_cache(asset_code, context)
-        benchmark_name = str(valuation["benchmark_name"] or benchmark_code)
+        if preset is not None:
+            asset_name = preset.display_name
+        else:
+            asset_name = await get_asset_name_with_cache(pricing_asset_code, context)
+        benchmark_name = str(
+            valuation["benchmark_name"]
+            or (preset.benchmark_name if preset and preset.benchmark_code == benchmark_code else benchmark_code)
+        )
         if work:
             await work.progress("正在计算初始评分，完成后才保存规则。")
         draft = dict(id=0, user_id=update.effective_user.id, asset_code=asset_code,
-                     asset_name=asset_name, benchmark_code=benchmark_code,
+                     asset_name=asset_name, pricing_asset_code=stored_pricing_code,
+                     benchmark_code=benchmark_code,
                      benchmark_name=benchmark_name, min_score=min_score)
         snapshot = await evaluate_opportunity(draft, context, quote=quote, spot_price=price)
         if work:
@@ -346,15 +429,16 @@ async def _add_opportunity_rule(update, context, args, work=None):
             created_rule_id = db_execute(
                 """
                 INSERT INTO opportunity_rules (
-                    user_id, asset_code, asset_name, benchmark_code, benchmark_name,
+                    user_id, asset_code, asset_name, pricing_asset_code, benchmark_code, benchmark_name,
                     min_score, last_score, last_level, last_observed_at,
                     last_monitor_score, last_monitor_level, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     update.effective_user.id,
                     asset_code,
                     asset_name,
+                    stored_pricing_code,
                     benchmark_code,
                     benchmark_name,
                     min_score,
@@ -377,14 +461,23 @@ async def _add_opportunity_rule(update, context, args, work=None):
         save_opportunity_snapshot(snapshot, critical=True)
         creation_complete = True
         guidance, markup = _delivery_guidance(update.effective_user.id)
+        proxy_line = f"行情代理：{preset.pricing_asset_name} ({stored_pricing_code})\n" if stored_pricing_code and preset else (
+            f"行情代理：{stored_pricing_code}\n" if stored_pricing_code else ""
+        )
+        pairing_note = (
+            "已使用经核实的预设资产—估值基准配对。"
+            if preset is not None and preset.benchmark_code == benchmark_code
+            else "提示：机器人只验证两端数据可用，不会自动验证资产实际跟踪该估值基准，请自行核对。"
+        )
         await report(
             "✅ 红利机会监控已创建\n\n"
             f"资产：{asset_name} ({asset_code})\n"
+            f"{proxy_line}"
             f"估值基准：{benchmark_name} ({benchmark_code})\n\n"
             f"当前评分：{snapshot.total_score:.0f} / 100\n"
             f"机会等级：{OPPORTUNITY_LEVEL_LABELS.get(snapshot.level, snapshot.level)}\n\n"
             f"{guidance}\n\n"
-            "提示：机器人只验证两端数据可用，不会自动验证资产实际跟踪该估值基准，请自行核对。",
+            f"{pairing_note}",
             reply_markup=markup,
         )
     except AccessRevoked:
@@ -692,6 +785,8 @@ async def _proxy_status_command(update, context, args, work=None):
 async def refresh_cache_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.bot_data[KEY_HIST_CACHE] = {}
     context.bot_data[KEY_HIST_FAILURE_CACHE] = {}
+    context.bot_data[KEY_BROAD_MARKET_CACHE] = {}
+    context.bot_data[KEY_BROAD_MARKET_FAILURE_AT] = {}
     context.bot_data[KEY_CACHE_DATE] = None
     context.bot_data.pop(VALUATION_FAILURE_CACHE_KEY, None)
     context.bot_data.pop(BOND_FAILURE_CACHE_KEY, None)

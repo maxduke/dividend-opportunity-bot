@@ -5,7 +5,10 @@ from pathlib import Path
 
 
 def hang(marker):
-    Path(marker).write_text(str(os.getpid()))
+    marker_path = Path(marker)
+    tmp_path = marker_path.with_suffix(".tmp")
+    tmp_path.write_text(str(os.getpid()))
+    tmp_path.replace(marker_path)
     while True:
         time.sleep(1)
 

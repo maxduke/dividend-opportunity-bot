@@ -164,3 +164,47 @@ def test_replay_does_not_use_future_values_for_an_earlier_score():
     assert before_row["forward_21d"] != after_row["forward_21d"]
 
     print_report(before)
+
+
+def test_v2_replay_no_lookahead_and_smart_dca(capsys):
+    from scripts.analyze_scoring import simulate_smart_dca
+
+    dates = pd.bdate_range("2024-01-02", periods=320)
+    target = dates[270].date()
+    # Price dips around day 270 then rebounds so Smart DCA lowers average cost
+    closes = [100.0] * 240 + [80.0] * 40 + [110.0] * 40
+    amounts = [100.0] * 320
+    prices = pd.DataFrame({"日期": dates, "收盘": closes, "成交额": amounts})
+    market_prices = pd.DataFrame({"日期": dates, "收盘": [4000.0] * 320})
+    valuations = [
+        {"valuation_date": dates[0].date(), "dividend_yield2": 4.8, "pe2": 9.0, "pb": 0.90},
+        {"valuation_date": target, "dividend_yield2": 5.2, "pe2": 8.5, "pb": 0.85},
+    ]
+    bonds = [{"yield_date": dates[0].date(), "cn10y": 1.8, "source": "chinabond"}]
+
+    changed_prices = prices.copy()
+    changed_prices.loc[changed_prices["日期"] > pd.Timestamp(target), "成交额"] = 99999.0
+    changed_market = market_prices.copy()
+    changed_market.loc[changed_market["日期"] > pd.Timestamp(target), "收盘"] = 99999.0
+
+    kwargs = {"minimum_observations": 999, "minimum_span_years": 99, "scoring_model": "v2"}
+    before = replay_scores(prices, valuations, bonds, market_prices=market_prices, **kwargs)
+    after = replay_scores(changed_prices, valuations, bonds, market_prices=changed_market, **kwargs)
+
+    b_row = before.loc[before["date"] == target].iloc[0]
+    a_row = after.loc[after["date"] == target].iloc[0]
+    for col in ("crowding_ratio", "relative_strength_60d", "pb_score", "total_score", "level"):
+        assert b_row[col] == a_row[col]
+
+    dca = simulate_smart_dca(before, freq_days=21)
+    assert dca is not None
+    assert dca["contributions"] > 5
+    assert dca["smart_avg_cost"] < dca["fixed_avg_cost"]
+    assert dca["excess_return_pct"] > 0
+
+    print_report(before)
+    output = capsys.readouterr().out
+    assert "model=V2" in output
+    assert "pb_score:" in output
+    assert "crowding_subscore:" in output
+    assert "Smart DCA vs Fixed DCA" in output

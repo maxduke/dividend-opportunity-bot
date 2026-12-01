@@ -550,3 +550,130 @@ def test_alert_and_briefing_share_metric_lines():
         f"{RSI_LABEL}：28.4",
     ]
     assert "\n".join(lines) in format_opportunity_alert(snapshot)
+
+
+def test_evaluate_opportunity_uses_pricing_proxy_and_displays_pb_and_source(monkeypatch, mock_calendar_preload):
+    dates = pd.date_range("2025-08-01", periods=300, freq="D")
+    history = pd.DataFrame({"收盘": [1.50] * 300}, index=dates)
+    history.attrs["price_basis"] = "qfq"
+    history.attrs["price_basis_asof"] = "2026-08-24"
+    rule = _rule(
+        asset_code="008163",
+        asset_name="南方标普红利低波50ETF联接A",
+        pricing_asset_code="515450",
+        benchmark_code="SPCLLHCP",
+        benchmark_name="标普中国A股大盘红利低波50",
+    )
+    valuation = {
+        "valuation_date": "2026-08-24",
+        "benchmark_name": "标普中国A股大盘红利低波50",
+        "pe1": 10.8,
+        "pe2": 10.8,
+        "pb": 0.90,
+        "dividend_yield1": 4.7,
+        "dividend_yield2": 4.7,
+        "source": "etf_holdings",
+    }
+    bond = {"yield_date": "2026-08-24", "cn10y": 1.8, "source": "chinabond"}
+    context = SimpleNamespace(bot_data={})
+    hist_fetch = AsyncMock(return_value=history)
+    quote_fetch = AsyncMock(return_value=({}, True))
+
+    monkeypatch.setattr("src.opportunity._now", lambda: datetime.fromisoformat("2026-08-24T14:50:00+08:00"))
+    monkeypatch.setattr("src.opportunity.runtime_history_is_usable", lambda df, *a: df is not None)
+    monkeypatch.setattr("src.opportunity.get_history_data_cached", hist_fetch)
+    monkeypatch.setattr("src.opportunity._fetch_all_realtime_quotes", quote_fetch)
+    monkeypatch.setattr("src.opportunity.get_broad_market_history_cached", AsyncMock(return_value=None))
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=valuation))
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond))
+    monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: [])
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: [bond])
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
+
+    snapshot = asyncio.run(evaluate_opportunity(rule, context))
+
+    hist_fetch.assert_awaited_once()
+    assert hist_fetch.await_args.args[1] == "515450"
+    quote_fetch.assert_awaited_once_with(context, ["515450"])
+    assert snapshot.pricing_asset_code == "515450"
+    assert snapshot.pb == 0.90
+    assert snapshot.valuation_source == "etf_holdings"
+
+    detail = format_opportunity_detail(snapshot)
+    assert "行情代理：<code>515450</code>" in detail
+    assert "PB：0.90" in detail
+    assert "指数估值：2026-08-24（ETF持仓加权）" in detail
+    assert "行情代理：<code>515450</code>" in format_opportunity_alert(snapshot)
+
+
+def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_preload):
+    from src.opportunity import compute_score_attribution
+
+    dates = pd.bdate_range("2025-07-01", periods=300)
+    # Price drops on last days so MA200/DD/RSI are favorable, while turnover spikes (overheated crowding).
+    closes = [1.50] * 280 + [1.25] * 20
+    amounts = [100.0] * 280 + [200.0] * 20
+    history = pd.DataFrame({"收盘": closes, "成交额": amounts}, index=dates)
+    history.attrs["price_basis"] = "qfq"
+    history.attrs["price_basis_asof"] = dates[-1].date().isoformat()
+    market_df = pd.DataFrame({"收盘": [4000.0] * 200 + [4400.0] * 100}, index=dates)
+
+    rule = _rule(id=0, asset_code="008163", pricing_asset_code="515450", benchmark_code="SPCLLHCP")
+    valuation = {
+        "valuation_date": dates[-1].date().isoformat(),
+        "benchmark_name": "标普红利低波50",
+        "pe1": 9.0,
+        "pe2": 9.0,
+        "pb": 0.80,
+        "dividend_yield1": 5.2,
+        "dividend_yield2": 5.2,
+        "source": "etf_holdings",
+    }
+    bond = {"yield_date": dates[-1].date().isoformat(), "cn10y": 1.6, "source": "chinabond"}
+    context = SimpleNamespace(bot_data={})
+
+    monkeypatch.setattr("src.opportunity._now", lambda: datetime.combine(dates[-1].date(), datetime.min.time()).replace(hour=14, minute=50, tzinfo=ZoneInfo("Asia/Shanghai")))
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=valuation))
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond))
+    monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: [])
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: [bond])
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
+
+    prev = _snapshot(73, "MODERATE")
+    prev.scoring_model = "v2"
+    prev.valuation_score = 40
+    prev.long_term_score = 18
+    prev.tactical_score = 5
+    prev.crowding_score = 10
+
+    snap = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            context,
+            spot_price=1.25,
+            hist_df=history,
+            scoring_model="v2",
+            market_df=market_df,
+            previous_snapshot=prev,
+        )
+    )
+
+    assert snap.scoring_model == "v2"
+    assert snap.crowding_level == "OVERHEATED"
+    assert snap.total_score >= 75
+    # Overheated crowding must cap STRONG/RARE down to MODERATE
+    assert snap.level == "MODERATE"
+    assert any("交易拥挤过热" in note for note in snap.data_notes)
+    assert snap.score_delta is not None and snap.score_delta_reason is not None
+    assert "拥挤" in snap.score_delta_reason
+
+    detail = format_opportunity_detail(snap)
+    assert "V2（多维增强）" in detail
+    assert "交易拥挤度（20/120量比）：2.00x" in detail
+    assert "股息率/国债比值：3.25x" in detail
+    assert "较上次：" in detail
+
+    # Cross-model attribution returns None
+    v1_prev = _snapshot(50, "WATCH")
+    v1_prev.scoring_model = "v1"
+    assert compute_score_attribution(v1_prev, snap) == (None, None)

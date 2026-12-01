@@ -606,3 +606,77 @@ def test_sent_alert_still_records_audit_when_rule_edited_mid_delivery(monkeypatc
     save_snap.assert_called_once_with(snapshot, alert_sent=True)
     rec_alert.assert_called_once_with(1, snapshot, now)
     rec_eval.assert_not_called()
+
+
+def test_daily_briefing_fetches_deduplicated_pricing_proxy_codes(monkeypatch, mock_calendar_preload):
+    from src import jobs
+    from src.opportunity import OpportunitySnapshot
+
+    now = datetime.fromisoformat("2026-11-30T14:50:00+08:00")
+    monkeypatch.setattr(jobs, "datetime", SimpleNamespace(now=lambda tz=None: now))
+    monkeypatch.setattr(jobs, "is_trading_day", lambda *a: True)
+    monkeypatch.setattr(jobs, "calendar_covers", lambda *a: True)
+
+    rules = [
+        {
+            "id": 1,
+            "user_id": 9,
+            "asset_code": "008163",
+            "asset_name": "南方标普红利低波50ETF联接A",
+            "pricing_asset_code": "515450",
+            "benchmark_code": "SPCLLHCP",
+        },
+        {
+            "id": 2,
+            "user_id": 9,
+            "asset_code": "515450",
+            "asset_name": "红利低波50ETF南方",
+            "pricing_asset_code": None,
+            "benchmark_code": "SPCLLHCP",
+        },
+    ]
+
+    def fake_db_execute(query, *args, **kwargs):
+        if "FROM whitelist" in query:
+            return [{"user_id": 9}]
+        if "FROM opportunity_rules" in query:
+            return rules
+        return []
+
+    quote_fetch = AsyncMock(return_value=({"515450": object()}, True))
+    hist_load = AsyncMock(return_value={})
+    eval_calls = []
+
+    async def fake_eval(rule, context, **kwargs):
+        eval_calls.append((rule["id"], kwargs["quote"]))
+        return OpportunitySnapshot(
+            rule["id"],
+            rule["asset_code"],
+            rule["asset_name"],
+            rule["benchmark_code"],
+            "标普红利低波50",
+            now.isoformat(),
+            total_score=70,
+            level="MODERATE",
+            technical_price_basis="qfq_realtime",
+            pricing_asset_code=rule.get("pricing_asset_code") or rule["asset_code"],
+        )
+
+    send_msg = AsyncMock()
+    monkeypatch.setattr(jobs, "db_execute", fake_db_execute)
+    monkeypatch.setattr(jobs, "rule_is_current", lambda r: True)
+    monkeypatch.setattr(jobs, "_fetch_all_realtime_quotes", quote_fetch)
+    monkeypatch.setattr(jobs, "_load_opportunity_history", hist_load)
+    monkeypatch.setattr(jobs, "evaluate_opportunity", fake_eval)
+    monkeypatch.setattr(jobs, "save_opportunity_snapshot", Mock())
+    monkeypatch.setattr(jobs, "record_rule_evaluation", Mock())
+
+    ctx = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send_msg))
+    asyncio.run(jobs._daily_briefing_job(ctx))
+
+    quote_fetch.assert_awaited_once_with(ctx, ["515450"])
+    hist_load.assert_awaited_once_with(ctx, ["515450"], now)
+    assert len(eval_calls) == 2
+    assert all(q is not None for _, q in eval_calls)
+    briefing_text = send_msg.await_args.kwargs["text"]
+    assert "[代理 515450]" in briefing_text
