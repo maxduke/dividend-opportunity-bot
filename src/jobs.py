@@ -22,6 +22,7 @@ from telegram.ext import ContextTypes
 
 from .config import (
     ADMIN_USER_ID,
+    CROWDING_LEVEL_LABELS,
     DATA_QUALITY_LABELS,
     ENABLE_INTRADAY_MONITOR,
     OPPORTUNITY_LEVEL_LABELS,
@@ -55,6 +56,7 @@ from .opportunity import (
     should_send_opportunity_alert,
     snapshot_should_persist,
 )
+from .presets import resolve_pricing_asset_code
 from .utils import split_message
 
 logger = logging.getLogger(__name__)
@@ -153,7 +155,7 @@ async def _check_opportunity_job(context: ContextTypes.DEFAULT_TYPE):
         return
 
     now = datetime.now(SHANGHAI_TZ)
-    codes = sorted({rule["asset_code"] for rule in rules})
+    codes = sorted({resolve_pricing_asset_code(rule) for rule in rules})
     history = await _load_opportunity_history(context, codes, now)
     quotes, success = await _fetch_all_realtime_quotes(context, codes)
     if not success:
@@ -216,7 +218,8 @@ async def _evaluate_opportunity_rules(context, rules, quotes, history, now):
         try:
             if not rule_is_current(rule):
                 continue
-            quote = quotes.get(rule["asset_code"])
+            pricing_code = resolve_pricing_asset_code(rule)
+            quote = quotes.get(pricing_code)
             if quote is None:
                 logger.warning("实时价格缺失，跳过 Opportunity Rule: %s", rule["id"])
                 continue
@@ -227,7 +230,7 @@ async def _evaluate_opportunity_rules(context, rules, quotes, history, now):
                 hist_df=(
                     cached
                     if runtime_history_is_usable(
-                        (cached := history.get(rule["asset_code"])),
+                        (cached := history.get(pricing_code)),
                         TECHNICAL_HISTORY_DAYS,
                         now,
                     )
@@ -314,7 +317,7 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
     if not rules:
         return
 
-    codes = sorted({rule["asset_code"] for rule in rules})
+    codes = sorted({resolve_pricing_asset_code(rule) for rule in rules})
     quotes, success = await _fetch_all_realtime_quotes(context, codes)
     if not success:
         logger.warning("每日简报实时行情不可用，将尝试历史收盘与估值数据。")
@@ -322,7 +325,8 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
 
     snapshots = {}
     for rule in rules:
-        quote = quotes.get(rule["asset_code"])
+        pricing_code = resolve_pricing_asset_code(rule)
+        quote = quotes.get(pricing_code)
         try:
             if not rule_is_current(rule):
                 continue
@@ -334,7 +338,7 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                 hist_df=(
                     cached
                     if runtime_history_is_usable(
-                        (cached := history.get(rule["asset_code"])),
+                        (cached := history.get(pricing_code)),
                         TECHNICAL_HISTORY_DAYS,
                         now,
                     )
@@ -377,13 +381,25 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                     message += html.escape(snapshot.data_notes[0]) + "\n"
             technically_degraded = snapshot.technical_price_basis == "unavailable"
             displayed_quality = "DEGRADED" if technically_degraded else snapshot.data_quality
+            proxy_suffix = (
+                f" [代理 {html.escape(snapshot.pricing_asset_code)}]"
+                if snapshot.pricing_asset_code and snapshot.pricing_asset_code != snapshot.asset_code
+                else ""
+            )
+            extra_lines = ""
+            if getattr(snapshot, "score_delta_reason", None):
+                extra_lines += f"  较上次：{html.escape(snapshot.score_delta_reason)}\n"
+            if getattr(snapshot, "crowding_ratio", None) is not None:
+                c_label = CROWDING_LEVEL_LABELS.get(snapshot.crowding_level, snapshot.crowding_level or "暂无")
+                extra_lines += f"  拥挤度：{snapshot.crowding_ratio:.2f}x（{html.escape(c_label)}）\n"
             message += (
-                f"{level_icon(snapshot.level)} <b>{html.escape(snapshot.asset_name)}</b> ({snapshot.asset_code})\n"
+                f"{level_icon(snapshot.level)} <b>{html.escape(snapshot.asset_name)}</b> ({snapshot.asset_code}){proxy_suffix}\n"
                 f"  评分：<b>{snapshot.total_score:.0f}</b> | 等级：{OPPORTUNITY_LEVEL_LABELS.get(snapshot.level, snapshot.level)}\n"
                 f"  模式：<code>{html.escape(SCORING_MODE_LABELS.get(snapshot.scoring_mode, snapshot.scoring_mode))}</code> | 数据：<code>{html.escape(DATA_QUALITY_LABELS.get(displayed_quality, displayed_quality))}</code>\n"
                 f"  技术数据：{'不可用' if technically_degraded else '可用'}\n"
                 f"  截至：价格 {html.escape(snapshot.technical_price_date or '暂无')} | 估值 {html.escape(snapshot.valuation_date or '暂无')}\n"
                 + "".join(f"  {line}\n" for line in format_metric_lines(snapshot))
+                + extra_lines
                 + "\n"
             )
         try:

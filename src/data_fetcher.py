@@ -17,12 +17,15 @@ from .config import (
     ADMIN_USER_ID,
     AKSHARE_CALL_TIMEOUT_SECONDS,
     AKSHARE_PROXY_CALL_TIMEOUT_SECONDS,
+    BROAD_MARKET_SYMBOL,
     ENABLE_AKSHARE_PROXY_PATCH,
     ETF_PREFIXES,
     FETCH_FAILURE_THRESHOLD,
     FETCH_RETRY_ATTEMPTS,
     FETCH_RETRY_DELAY_SECONDS,
     HISTORY_FAILURE_COOLDOWN_MINUTES,
+    KEY_BROAD_MARKET_CACHE,
+    KEY_BROAD_MARKET_FAILURE_AT,
     KEY_CACHE_DATE,
     KEY_HIST_CACHE,
     KEY_HIST_FAILURE_CACHE,
@@ -423,8 +426,71 @@ def ensure_daily_history_cache(context: ContextTypes.DEFAULT_TYPE, now: datetime
         logger.info(f"日期变更或首次运行，清空并重建 {today_str} 的历史数据缓存。")
         bot_data[KEY_HIST_CACHE] = {}
         bot_data[KEY_HIST_FAILURE_CACHE] = {}
+        bot_data[KEY_BROAD_MARKET_CACHE] = {}
+        bot_data[KEY_BROAD_MARKET_FAILURE_AT] = {}
         bot_data[KEY_CACHE_DATE] = today_str
     return bot_data.get(KEY_HIST_CACHE, {})
+
+
+async def get_broad_market_history_cached(
+    context: ContextTypes.DEFAULT_TYPE,
+    now: Optional[datetime] = None,
+    symbol: str = BROAD_MARKET_SYMBOL,
+) -> Optional[pd.DataFrame]:
+    """Share one daily free broad-market index history fetch across all rules."""
+    current = now or datetime.now(SHANGHAI_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        current = current.astimezone(SHANGHAI_TZ)
+
+    locks = context.bot_data.setdefault("broad_market_locks", {})
+    lock = locks.setdefault(symbol, asyncio.Lock())
+    async with lock:
+        ensure_daily_history_cache(context, current)
+        market_cache = context.bot_data.setdefault(KEY_BROAD_MARKET_CACHE, {})
+        cached = market_cache.get(symbol)
+        if cached is not None and not cached.empty:
+            return cached
+
+        failures = context.bot_data.setdefault(KEY_BROAD_MARKET_FAILURE_AT, {})
+        failed_at = failures.get(symbol)
+        if (
+            HISTORY_FAILURE_COOLDOWN_MINUTES > 0
+            and isinstance(failed_at, datetime)
+        ):
+            failed_dt = failed_at.replace(tzinfo=SHANGHAI_TZ) if failed_at.tzinfo is None else failed_at
+            if (current - failed_dt).total_seconds() < HISTORY_FAILURE_COOLDOWN_MINUTES * 60:
+                return None
+
+        async def operation():
+            try:
+                raw = await _call_akshare(
+                    ak.stock_zh_index_daily,
+                    symbol=symbol,
+                    use_proxy=False,
+                )
+                if raw is None or raw.empty:
+                    return None
+                frame = normalize_hist_df(raw)
+                if frame is None or frame.empty or "日期" not in frame.columns:
+                    return None
+                frame = frame.set_index("日期").sort_index()
+                return frame
+            except Exception as exc:
+                logger.warning("获取宽基指数(%s)历史数据失败: %s", symbol, exc)
+                return None
+
+        fetched = await _run_with_retries(operation, f"获取宽基指数({symbol})")
+        ensure_daily_history_cache(context, current)
+        market_cache = context.bot_data.setdefault(KEY_BROAD_MARKET_CACHE, {})
+        failures = context.bot_data.setdefault(KEY_BROAD_MARKET_FAILURE_AT, {})
+        if fetched is None or fetched.empty:
+            failures[symbol] = current
+            return None
+        market_cache[symbol] = fetched
+        failures.pop(symbol, None)
+        return fetched
 
 
 # --- 资产名称缓存 ---

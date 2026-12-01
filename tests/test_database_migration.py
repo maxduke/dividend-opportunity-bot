@@ -77,7 +77,35 @@ def test_legacy_database_migration_is_non_destructive(monkeypatch, tmp_path):
         "benchmark_valuation_snapshots",
         "macro_yield_snapshots",
         "opportunity_snapshots",
+        "etf_holdings_cache",
     } <= tables
+
+    rule_columns = {
+        row["name"]
+        for row in database.db_execute("PRAGMA table_info(opportunity_rules)", fetchall=True)
+    }
+    assert "pricing_asset_code" in rule_columns
+    val_columns = {
+        row["name"]
+        for row in database.db_execute("PRAGMA table_info(benchmark_valuation_snapshots)", fetchall=True)
+    }
+    assert "pb" in val_columns
+    assert {
+        "pb",
+        "valuation_source",
+        "pricing_asset_code",
+        "scoring_model",
+        "dividend_bond_ratio",
+        "pe_percentile",
+        "pb_percentile",
+        "rsi14",
+        "ma60_deviation",
+        "crowding_ratio",
+        "crowding_level",
+        "relative_strength_60d",
+        "score_delta",
+        "score_delta_reason",
+    } <= snapshot_columns
 
 
 def test_existing_opportunity_rule_baseline_is_migrated_once(monkeypatch, tmp_path):

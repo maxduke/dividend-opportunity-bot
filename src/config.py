@@ -88,11 +88,14 @@ TECHNICAL_HISTORY_DAYS = _parse_int('TECHNICAL_HISTORY_DAYS', 550)
 ENABLE_INTRADAY_MONITOR = _parse_bool('ENABLE_INTRADAY_MONITOR')
 VALUATION_CACHE_HOURS = _parse_float('VALUATION_CACHE_HOURS', 12.0)
 BOND_CACHE_HOURS = _parse_float('BOND_CACHE_HOURS', 12.0)
+ETF_HOLDINGS_CACHE_DAYS = _parse_float('ETF_HOLDINGS_CACHE_DAYS', 14.0)
 VALUATION_STALE_MAX_TRADING_DAYS = _parse_int('VALUATION_STALE_MAX_TRADING_DAYS', 3)
 VALUATION_PERCENTILE_MIN_OBS = _parse_int('VALUATION_PERCENTILE_MIN_OBS', 252)
 VALUATION_PERCENTILE_MIN_SPAN_YEARS = _parse_float('VALUATION_PERCENTILE_MIN_SPAN_YEARS', 2.0)
 VALUATION_PERCENTILE_LOOKBACK_YEARS = _parse_int('VALUATION_PERCENTILE_LOOKBACK_YEARS', 5)
 CSI_DIVIDEND_YIELD_FIELD = os.getenv('CSI_DIVIDEND_YIELD_FIELD', '股息率2')
+SCORING_MODEL = os.getenv('SCORING_MODEL', 'v1').strip().lower()
+BROAD_MARKET_SYMBOL = os.getenv('BROAD_MARKET_SYMBOL', 'sh000300').strip()
 OPPORTUNITY_ALERT_THRESHOLD = _parse_float('OPPORTUNITY_ALERT_THRESHOLD', 60.0)
 MIN_VALUATION_SCORE_FOR_OPPORTUNITY = _parse_float('MIN_VALUATION_SCORE_FOR_OPPORTUNITY', 20.0)
 OPPORTUNITY_ALERT_COOLDOWN_MINUTES = _parse_int('OPPORTUNITY_ALERT_COOLDOWN_MINUTES', 240)
@@ -123,6 +126,8 @@ KEY_HIST_CACHE = 'hist_data_cache'
 KEY_NAME_CACHE = 'name_cache'
 KEY_CACHE_DATE = 'cache_date'
 KEY_HIST_FAILURE_CACHE = 'hist_failure_cache'
+KEY_BROAD_MARKET_CACHE = 'broad_market_cache'
+KEY_BROAD_MARKET_FAILURE_AT = 'broad_market_failure_at'
 KEY_QUOTE_FAILURE_COUNTS = 'quote_failure_counts'
 KEY_QUOTE_FAILURE_NOTIFIED = 'quote_failure_notification_sent'
 STOCK_PREFIXES = ('0', '3', '6', '4', '8')
@@ -163,6 +168,21 @@ PROXY_STATE_LABELS = {
     'UNVERIFIED': '无法验证',
     'LOW_BALANCE': '余额偏低',
 }
+VALUATION_SOURCE_LABELS = {
+    'csindex': '中证指数',
+    'etf_holdings': 'ETF持仓加权',
+    'csv_import': '本地历史导入',
+}
+SCORING_MODEL_LABELS = {
+    'v1': 'V1（经典）',
+    'v2': 'V2（多维增强）',
+}
+CROWDING_LEVEL_LABELS = {
+    'LOW': '低拥挤（筹码清爽）',
+    'NORMAL': '正常',
+    'ELEVATED': '偏热',
+    'OVERHEATED': '⚠️ 拥挤过热',
+}
 
 
 def _valid_briefing_time(value):
@@ -197,6 +217,8 @@ def validate_config():
         errors.append(f"VALUATION_CACHE_HOURS 必须 > 0，当前值: {VALUATION_CACHE_HOURS}")
     if BOND_CACHE_HOURS <= 0:
         errors.append(f"BOND_CACHE_HOURS 必须 > 0，当前值: {BOND_CACHE_HOURS}")
+    if ETF_HOLDINGS_CACHE_DAYS <= 0 or not math.isfinite(ETF_HOLDINGS_CACHE_DAYS):
+        errors.append(f"ETF_HOLDINGS_CACHE_DAYS 必须是有限的正数，当前值: {ETF_HOLDINGS_CACHE_DAYS}")
     if VALUATION_STALE_MAX_TRADING_DAYS < 0:
         errors.append(
             "VALUATION_STALE_MAX_TRADING_DAYS 必须 >= 0，"
@@ -215,6 +237,10 @@ def validate_config():
         )
     if CSI_DIVIDEND_YIELD_FIELD not in ('股息率1', '股息率2'):
         errors.append(f"CSI_DIVIDEND_YIELD_FIELD 必须是 股息率1 或 股息率2，当前值: {CSI_DIVIDEND_YIELD_FIELD}")
+    if SCORING_MODEL not in ('v1', 'v2'):
+        errors.append(f"SCORING_MODEL 必须是 v1 或 v2，当前值: {SCORING_MODEL}")
+    if not BROAD_MARKET_SYMBOL:
+        errors.append("BROAD_MARKET_SYMBOL 不能为空")
     if not 0 <= OPPORTUNITY_ALERT_THRESHOLD <= 100:
         errors.append(f"OPPORTUNITY_ALERT_THRESHOLD 必须在 0 到 100 之间，当前值: {OPPORTUNITY_ALERT_THRESHOLD}")
     if not 0 <= MIN_VALUATION_SCORE_FOR_OPPORTUNITY <= 50:
@@ -292,8 +318,14 @@ def log_config():
     logger.info(f"检查间隔: {CHECK_INTERVAL_SECONDS}秒")
     logger.info(f"数据库文件: {DB_FILE}")
     logger.info(f"盘中高频监控: {'开启' if ENABLE_INTRADAY_MONITOR else '关闭'}")
-    logger.info(f"估值缓存: {VALUATION_CACHE_HOURS}小时，国债缓存: {BOND_CACHE_HOURS}小时")
-    logger.info(f"估值字段: {CSI_DIVIDEND_YIELD_FIELD}，机会告警阈值: {OPPORTUNITY_ALERT_THRESHOLD}")
+    logger.info(
+        f"估值缓存: {VALUATION_CACHE_HOURS}小时，国债缓存: {BOND_CACHE_HOURS}小时，"
+        f"ETF持仓缓存: {ETF_HOLDINGS_CACHE_DAYS}天"
+    )
+    logger.info(
+        f"估值字段: {CSI_DIVIDEND_YIELD_FIELD}，评分模型: {SCORING_MODEL}，"
+        f"宽基基准: {BROAD_MARKET_SYMBOL}，机会告警阈值: {OPPORTUNITY_ALERT_THRESHOLD}"
+    )
     logger.info(
         f"估值过期上限: {VALUATION_STALE_MAX_TRADING_DAYS}个交易日，"
         f"分位样本: {VALUATION_PERCENTILE_MIN_OBS}，"

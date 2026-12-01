@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import sqlite3
 import sys
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -21,6 +23,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import requests
 
 # ``python scripts/analyze_scoring.py`` does not put the repository root on
 # ``sys.path``; make the documented CLI work without requiring installation.
@@ -29,6 +32,7 @@ if __package__ in (None, ""):
 
 from src import config as runtime_config
 from src.config import (
+    BROAD_MARKET_SYMBOL,
     CSI_DIVIDEND_YIELD_FIELD,
     MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
     RSI_PERIOD,
@@ -39,22 +43,49 @@ from src.config import (
 from src.metrics import (
     calculate_52w_drawdown,
     calculate_52w_high,
+    calculate_crowding_ratio,
+    calculate_dividend_bond_ratio,
     calculate_ma200,
     calculate_ma200_deviation,
+    calculate_ma60_deviation,
     calculate_percentile,
+    calculate_relative_strength_60d,
+    classify_crowding_level,
     classify_opportunity_level,
+    classify_opportunity_level_v2,
+    score_crowding_v2,
     score_dividend_bond_spread,
     score_dividend_yield,
+    score_dividend_yield_v2,
     score_drawdown,
+    score_drawdown_v2,
     score_ma200,
+    score_ma200_v2,
+    score_ma60_v2,
+    score_pb_v2,
+    score_relative_strength_v2,
     score_rsi,
+    score_rsi14_v2,
+    score_rsi6_v2,
+    score_spread_or_ratio_v2,
     total_score,
 )
-from src.scoring_config import OPPORTUNITY_LEVELS
+from src.presets import get_asset_preset
+from src.scoring_config import OPPORTUNITY_LEVELS, V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY
+from src.utils import get_sina_symbol
 
 HORIZONS = (21, 63, 126, 252)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 PRICE_ADJUSTMENTS = ("hfq", "qfq")
+PRICE_SOURCES = ("etf", "nav", "auto")
+MODEL_CHOICES = ("v1", "v2", "compare")
+SMART_DCA_WEIGHTS = {
+    "NEUTRAL": 0.5,
+    "WATCH": 1.0,
+    "MODERATE": 1.5,
+    "STRONG": 2.0,
+    "RARE": 3.0,
+}
 COMPONENT_COLUMNS = (
     "dividend_yield_score",
     "spread_score",
@@ -68,6 +99,30 @@ COMPONENT_MAXIMUMS = {
     "ma200_score": 20,
     "drawdown_score": 10,
     "rsi_score": 20,
+}
+V2_COMPONENT_COLUMNS = (
+    "dividend_yield_score",
+    "spread_score",
+    "pb_score",
+    "ma200_score",
+    "drawdown_score",
+    "ma60_score",
+    "rsi14_score",
+    "rsi_score",
+    "crowding_subscore",
+    "rs60_score",
+)
+V2_COMPONENT_MAXIMUMS = {
+    "dividend_yield_score": 20,
+    "spread_score": 15,
+    "pb_score": 10,
+    "ma200_score": 15,
+    "drawdown_score": 5,
+    "ma60_score": 5,
+    "rsi14_score": 10,
+    "rsi_score": 5,
+    "crowding_subscore": 10,
+    "rs60_score": 5,
 }
 
 
@@ -119,9 +174,9 @@ def _records(rows: Any) -> list[Any]:
 
 
 def _normalise_price_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    """Return a sorted ``date``/``close`` frame and reject bad observations."""
+    """Return a sorted ``date``/``close`` (and optional ``amount``) frame and reject bad observations."""
     if frame is None or frame.empty:
-        return pd.DataFrame(columns=["date", "close"])
+        return pd.DataFrame(columns=["date", "close", "amount"])
     attrs = dict(getattr(frame, "attrs", {}))
     result = frame.copy()
     close_column = next(
@@ -134,11 +189,26 @@ def _normalise_price_frame(frame: pd.DataFrame) -> pd.DataFrame:
         (name for name in ("日期", "date", "Date", "datetime") if name in result.columns),
         None,
     )
+    amount_column = next(
+        (name for name in ("成交额", "amount", "Amount") if name in result.columns),
+        None,
+    )
     dates = result[date_column] if date_column else pd.Series(result.index, index=result.index)
     parsed_dates = pd.Series(pd.to_datetime(dates, errors="coerce"), index=result.index)
     if getattr(parsed_dates.dt, "tz", None) is not None:
         parsed_dates = parsed_dates.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
-    result = pd.DataFrame({"date": parsed_dates.dt.date, "close": pd.to_numeric(result[close_column], errors="coerce")})
+    amount_values = (
+        pd.to_numeric(result[amount_column], errors="coerce")
+        if amount_column is not None
+        else pd.Series(float("nan"), index=result.index)
+    )
+    result = pd.DataFrame(
+        {
+            "date": parsed_dates.dt.date,
+            "close": pd.to_numeric(result[close_column], errors="coerce"),
+            "amount": amount_values,
+        }
+    )
     result = result.dropna(subset=["date", "close"])
     result = result[result["close"] > 0]
     result = result.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
@@ -156,7 +226,9 @@ def _normalise_valuations(rows: Any) -> list[dict[str, Any]]:
             {
                 "date": row_date,
                 "dividend_yield1": _number(_field(row, "dividend_yield1", "股息率1")),
-                "dividend_yield2": _number(_field(row, "dividend_yield2", "股息率2")),
+                "dividend_yield2": _number(_field(row, "dividend_yield2", "股息率2", "dividend_yield", "股息率")),
+                "pe2": _number(_field(row, "pe2", "市盈率2", "pe", "市盈率")),
+                "pb": _number(_field(row, "pb", "市净率")),
                 "benchmark_name": _field(row, "benchmark_name", "指数名称", "指数中文简称"),
             }
         )
@@ -238,6 +310,34 @@ def _stale_by_price_sessions(valuation_date: date, current_date: date, price_dat
     return sessions > maximum
 
 
+def _causal_rsi_series(closes: pd.Series, period: int) -> list[Optional[float]]:
+    """Compute causal Wilder RSI matching calculate_rsi_wilder(closes[:i+1]) at every index."""
+    n = len(closes)
+    result: list[Optional[float]] = [None] * n
+    if period <= 0 or n < period + 1:
+        return result
+    delta = closes.diff()
+    gain = delta.clip(lower=0)
+    loss = -1 * delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, adjust=False).mean()
+    for i in range(period, n):
+        ag = avg_gain.iloc[i]
+        al = avg_loss.iloc[i]
+        if pd.isna(ag) or pd.isna(al):
+            continue
+        if ag == 0 and al == 0:
+            result[i] = 50.0
+        elif al == 0:
+            result[i] = 100.0
+        elif ag == 0:
+            result[i] = 0.0
+        else:
+            val = 100.0 - (100.0 / (1.0 + ag / al))
+            result[i] = round(float(val), 2) if math.isfinite(val) else None
+    return result
+
+
 def replay_scores(
     prices: pd.DataFrame,
     valuations: Iterable[Any],
@@ -250,125 +350,380 @@ def replay_scores(
     minimum_span_years: float = float(getattr(runtime_config, "VALUATION_PERCENTILE_MIN_SPAN_YEARS", 2.0)),
     lookback_years: int = VALUATION_PERCENTILE_LOOKBACK_YEARS,
     stale_max_trading_days: int = int(getattr(runtime_config, "VALUATION_STALE_MAX_TRADING_DAYS", 3)),
+    scoring_model: str = "v1",
+    market_prices: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """Calculate one score per price date with no look-ahead data access."""
     price_rows = _normalise_price_frame(prices)
     valuation_rows = _normalise_valuations(valuations)
     bond_rows = _normalise_bonds(bonds)
+    active_model = str(scoring_model or "v1").strip().lower()
     field = "dividend_yield1" if CSI_DIVIDEND_YIELD_FIELD == "股息率1" else "dividend_yield2"
     price_dates = price_rows["date"].tolist()
+    n_prices = len(price_rows)
+    if not n_prices or not valuation_rows:
+        empty = pd.DataFrame()
+        empty.attrs["valuation_percentile_min_obs"] = minimum_observations
+        empty.attrs["valuation_percentile_min_span_years"] = minimum_span_years
+        empty.attrs["scoring_model"] = active_model
+        return empty
+
+    close_series = price_rows["close"].astype(float)
+    close_arr = close_series.tolist()
+    ma200_series = close_series.rolling(200, min_periods=200).mean().tolist()
+    ma60_series = close_series.rolling(60, min_periods=60).mean().tolist()
+    high_52w_series = close_series.rolling(252, min_periods=252).max().tolist()
+    rsi_series = _causal_rsi_series(close_series, rsi_period)
+    rsi14_series = _causal_rsi_series(close_series, 14)
+
+    crowding_series: list[Optional[float]] = [None] * n_prices
+    if "amount" in price_rows.columns and price_rows["amount"].notna().any():
+        valid_pos = []
+        for idx, amt in enumerate(price_rows["amount"].tolist()):
+            if amt is not None and pd.notna(amt) and float(amt) > 0:
+                valid_pos.append(float(amt))
+            if len(valid_pos) >= 60:
+                crowding_series[idx] = calculate_crowding_ratio(valid_pos)
+
+    rs60_by_date: dict[date, float] = {}
+    rs_common_dates: list[date] = []
+    if market_prices is not None and not market_prices.empty:
+        norm_market = _normalise_price_frame(market_prices)
+        if not norm_market.empty:
+            aligned = (
+                price_rows[["date", "close"]]
+                .rename(columns={"close": "asset"})
+                .merge(
+                    norm_market[["date", "close"]].rename(columns={"close": "market"}),
+                    on="date",
+                    how="inner",
+                )
+                .sort_values("date")
+                .reset_index(drop=True)
+            )
+            if len(aligned) >= 61:
+                a_ret = aligned["asset"] / aligned["asset"].shift(60) - 1.0
+                m_ret = aligned["market"] / aligned["market"].shift(60) - 1.0
+                rs_vals = a_ret - m_ret
+                for d_val, rs_val in zip(aligned["date"].tolist(), rs_vals.tolist()):
+                    if pd.notna(rs_val) and math.isfinite(rs_val):
+                        rs60_by_date[d_val] = float(rs_val)
+                        rs_common_dates.append(d_val)
+
+    val_dates = [row["date"] for row in valuation_rows]
+    bond_dates = [row["date"] for row in bond_rows]
+
+    def fast_match_bond(target: date) -> Optional[dict[str, Any]]:
+        pos = bisect_right(bond_dates, target)
+        if pos and (target - bond_dates[pos - 1]).days <= 7:
+            return bond_rows[pos - 1]
+        return None
+
+    dy_dates: list[date] = []
+    dy_vals: list[float] = []
+    pe_dates: list[date] = []
+    pe_vals: list[float] = []
+    pb_dates: list[date] = []
+    pb_vals: list[float] = []
+    spread_dates: list[date] = []
+    spread_vals: list[float] = []
+    for row in valuation_rows:
+        vd = row["date"]
+        dy_v = row.get(field)
+        if dy_v is not None:
+            dy_dates.append(vd)
+            dy_vals.append(dy_v)
+            b = fast_match_bond(vd)
+            if b is not None:
+                spread_dates.append(vd)
+                spread_vals.append(dy_v - b["cn10y"])
+        if row.get("pe2") is not None:
+            pe_dates.append(vd)
+            pe_vals.append(row["pe2"])
+        if row.get("pb") is not None:
+            pb_dates.append(vd)
+            pb_vals.append(row["pb"])
+
+    def slice_window(
+        dates_list: list[date],
+        values_list: list[float],
+        cutoff_date: date,
+        end_date: date,
+    ) -> tuple[list[float], bool]:
+        lo = bisect_left(dates_list, cutoff_date)
+        hi = bisect_right(dates_list, end_date)
+        count = hi - lo
+        if count < minimum_observations:
+            return values_list[lo:hi], False
+        span = (dates_list[hi - 1] - dates_list[lo]).days / 365.0
+        return values_list[lo:hi], span >= minimum_span_years
+
+    val_metrics_cache: dict[int, tuple[Any, ...]] = {}
     output: list[dict[str, Any]] = []
 
-    for index, current_row in price_rows.iterrows():
-        current_date = current_row["date"]
+    for index, current_date in enumerate(price_dates):
         if end and current_date > end:
             break
         if start and current_date < start:
             continue
         # A replay cannot invent a valuation before the first locally persisted row.
-        valuation = _latest_on_or_before(valuation_rows, current_date)
-        if valuation is None:
+        val_pos = bisect_right(val_dates, current_date)
+        if not val_pos:
             continue
+        val_idx = val_pos - 1
+        valuation = valuation_rows[val_idx]
         valuation_date = valuation["date"]
-        dividend_yield = valuation.get(field)
-        valuation_available = dividend_yield is not None
-        bond = _match_bond(bond_rows, valuation_date)
-        cn10y = bond["cn10y"] if bond else None
-        spread = dividend_yield - cn10y if dividend_yield is not None and cn10y is not None else None
 
-        prefix = price_rows.iloc[: index + 1]["close"]
-        ma200 = calculate_ma200(prefix)
-        ma_deviation = calculate_ma200_deviation(float(current_row["close"]), ma200)
-        high_52w = calculate_52w_high(prefix)
-        drawdown = calculate_52w_drawdown(float(current_row["close"]), high_52w)
-        try:
-            from src.data_fetcher import calculate_rsi_wilder
+        if val_idx not in val_metrics_cache:
+            dividend_yield = valuation.get(field)
+            pe2 = valuation.get("pe2")
+            pb = valuation.get("pb")
+            valuation_available = dividend_yield is not None
+            bond = fast_match_bond(valuation_date)
+            cn10y = bond["cn10y"] if bond else None
+            spread = dividend_yield - cn10y if dividend_yield is not None and cn10y is not None else None
+            ratio = calculate_dividend_bond_ratio(dividend_yield, cn10y)
 
-            rsi = calculate_rsi_wilder(prefix, period=rsi_period)
-        except (ImportError, TypeError):
-            rsi = None
+            cutoff = _years_before(valuation_date, lookback_years)
+            dy_slice, dy_mature = slice_window(dy_dates, dy_vals, cutoff, valuation_date)
+            spread_slice, spread_mature = slice_window(spread_dates, spread_vals, cutoff, valuation_date)
+            pe_slice, pe_mature = slice_window(pe_dates, pe_vals, cutoff, valuation_date)
+            pb_slice, pb_mature = slice_window(pb_dates, pb_vals, cutoff, valuation_date)
 
-        cutoff = _years_before(valuation_date, lookback_years)
-        dy_history = [
-            (row["date"], row[field])
-            for row in valuation_rows
-            if cutoff <= row["date"] <= valuation_date and row.get(field) is not None
-        ]
-        spread_history = _dated_spreads(
-            valuation_rows, bond_rows, field, valuation_date, lookback_years
-        )
-        dy_mature = _history_is_mature(dy_history, minimum_observations, minimum_span_years)
-        spread_mature = _history_is_mature(spread_history, minimum_observations, minimum_span_years)
-        dy_percentile = calculate_percentile(dividend_yield, [value for _, value in dy_history]) if dy_mature else None
-        spread_percentile = calculate_percentile(spread, [value for _, value in spread_history]) if spread_mature else None
+            dy_pct = calculate_percentile(dividend_yield, dy_slice) if dy_mature and dividend_yield is not None else None
+            spread_pct = calculate_percentile(spread, spread_slice) if spread_mature and spread is not None else None
+            pe_pct = calculate_percentile(pe2, pe_slice) if pe_mature and pe2 is not None else None
+            pb_pct = calculate_percentile(pb, pb_slice) if pb_mature and pb is not None else None
 
-        dividend_yield_score = score_dividend_yield(dividend_yield, dy_percentile)
-        spread_score = score_dividend_bond_spread(spread, spread_percentile)
-        ma200_score = score_ma200(ma_deviation)
-        drawdown_score = score_drawdown(drawdown)
-        rsi_score = score_rsi(rsi)
-        valuation_score = total_score(dividend_yield_score, spread_score)
-        long_term_score = total_score(ma200_score, drawdown_score)
-        tactical_score = total_score(rsi_score)
-        score = total_score(valuation_score, long_term_score, tactical_score)
-        if not valuation_available:
-            scoring_mode = "NONE"
-        elif dy_percentile is not None and spread_percentile is not None:
-            scoring_mode = "PERCENTILE"
-        elif dy_percentile is None and spread_percentile is None:
-            scoring_mode = "ABSOLUTE_FALLBACK"
+            if not valuation_available:
+                scoring_mode = "NONE"
+            elif dy_pct is not None and spread_pct is not None:
+                scoring_mode = "PERCENTILE"
+            elif dy_pct is None and spread_pct is None:
+                scoring_mode = "ABSOLUTE_FALLBACK"
+            else:
+                scoring_mode = "MIXED"
+
+            val_metrics_cache[val_idx] = (
+                dividend_yield, pe2, pb, valuation_available, bond, cn10y,
+                spread, ratio, dy_pct, spread_pct, pe_pct, pb_pct, scoring_mode,
+            )
+
+        (
+            dividend_yield, pe2, pb, valuation_available, bond, cn10y,
+            spread, ratio, dy_percentile, spread_percentile, pe_percentile, pb_percentile, scoring_mode,
+        ) = val_metrics_cache[val_idx]
+
+        current_price = float(close_arr[index])
+        ma200 = ma200_series[index]
+        if ma200 is not None and pd.isna(ma200):
+            ma200 = None
+        ma_deviation = calculate_ma200_deviation(current_price, ma200)
+        ma60 = ma60_series[index]
+        if ma60 is not None and pd.isna(ma60):
+            ma60 = None
+        ma60_deviation = calculate_ma200_deviation(current_price, ma60)
+        high_52w = high_52w_series[index]
+        if high_52w is not None and pd.isna(high_52w):
+            high_52w = None
+        drawdown = calculate_52w_drawdown(current_price, high_52w)
+        rsi = rsi_series[index]
+        rsi14 = rsi14_series[index]
+        crowding_ratio = crowding_series[index]
+        crowding_level = classify_crowding_level(crowding_ratio)
+
+        relative_strength_60d = None
+        if rs_common_dates:
+            rs_pos = bisect_right(rs_common_dates, current_date)
+            if rs_pos:
+                relative_strength_60d = rs60_by_date.get(rs_common_dates[rs_pos - 1])
+
+        sessions = (index + 1) - bisect_right(price_dates, valuation_date)
+        stale = sessions > stale_max_trading_days
+
+        if active_model == "v2":
+            dividend_yield_score = score_dividend_yield_v2(dividend_yield, dy_percentile)
+            spread_score = score_spread_or_ratio_v2(spread, ratio, spread_percentile)
+            pb_score = score_pb_v2(pb, pb_percentile)
+            ma200_score = score_ma200_v2(ma_deviation)
+            drawdown_score = score_drawdown_v2(drawdown)
+            ma60_score = score_ma60_v2(ma60_deviation)
+            rsi14_score = score_rsi14_v2(rsi14)
+            rsi_score = score_rsi6_v2(rsi)
+            crowding_subscore = score_crowding_v2(crowding_ratio)
+            rs60_score = score_relative_strength_v2(relative_strength_60d)
+            valuation_score = total_score(dividend_yield_score, spread_score, pb_score)
+            long_term_score = total_score(ma200_score, drawdown_score, ma60_score)
+            tactical_score = total_score(rsi14_score, rsi_score)
+            crowding_score = total_score(crowding_subscore, rs60_score)
+            score = total_score(valuation_score, long_term_score, tactical_score, crowding_score)
+            level = classify_opportunity_level_v2(
+                score,
+                valuation_available=valuation_available,
+                valuation_score=valuation_score,
+                stale_valuation=stale,
+                min_valuation_score=V2_MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
+                scoring_mode=scoring_mode,
+                crowding_ratio=crowding_ratio,
+            )
         else:
-            scoring_mode = "MIXED"
-        stale = _stale_by_price_sessions(
-            valuation_date, current_date, price_dates, stale_max_trading_days
-        )
-        level = _classify_level(
-            score,
-            valuation_available=valuation_available,
-            valuation_score=valuation_score,
-            stale_valuation=stale,
-            scoring_mode=scoring_mode,
-        )
+            dividend_yield_score = score_dividend_yield(dividend_yield, dy_percentile)
+            spread_score = score_dividend_bond_spread(spread, spread_percentile)
+            pb_score = 0.0
+            ma200_score = score_ma200(ma_deviation)
+            drawdown_score = score_drawdown(drawdown)
+            ma60_score = 0.0
+            rsi14_score = 0.0
+            rsi_score = score_rsi(rsi)
+            crowding_subscore = 0.0
+            rs60_score = 0.0
+            valuation_score = total_score(dividend_yield_score, spread_score)
+            long_term_score = total_score(ma200_score, drawdown_score)
+            tactical_score = total_score(rsi_score)
+            crowding_score = 0.0
+            score = total_score(valuation_score, long_term_score, tactical_score)
+            level = _classify_level(
+                score,
+                valuation_available=valuation_available,
+                valuation_score=valuation_score,
+                stale_valuation=stale,
+                scoring_mode=scoring_mode,
+            )
+
         output.append(
             {
                 "date": current_date,
-                "price": float(current_row["close"]),
+                "price": current_price,
                 "valuation_date": valuation_date,
                 "cn10y_date": bond["date"] if bond else None,
                 "cn10y_source": bond.get("source") if bond else None,
                 "dividend_yield_used": dividend_yield,
+                "pe2": pe2,
+                "pb": pb,
                 "cn10y": cn10y,
                 "dividend_bond_spread": spread,
+                "dividend_bond_ratio": ratio,
                 "dividend_yield_percentile": dy_percentile,
                 "spread_percentile": spread_percentile,
+                "pe_percentile": pe_percentile,
+                "pb_percentile": pb_percentile,
                 "dividend_yield_score": dividend_yield_score,
                 "spread_score": spread_score,
+                "pb_score": pb_score,
                 "ma200_score": ma200_score,
                 "drawdown_score": drawdown_score,
+                "ma60_score": ma60_score,
+                "rsi14_score": rsi14_score,
                 "rsi_score": rsi_score,
+                "crowding_subscore": crowding_subscore,
+                "rs60_score": rs60_score,
                 "valuation_score": valuation_score,
                 "long_term_score": long_term_score,
                 "tactical_score": tactical_score,
+                "crowding_score": crowding_score,
                 "total_score": score,
                 "score": score,
                 "level": level,
                 "scoring_mode": scoring_mode,
+                "scoring_model": active_model,
                 "stale_valuation": stale,
                 "ma200_deviation": ma_deviation,
+                "ma60_deviation": ma60_deviation,
                 "drawdown_52w": drawdown,
                 "rsi6": rsi,
+                "rsi14": rsi14,
+                "crowding_ratio": crowding_ratio,
+                "crowding_level": crowding_level,
+                "relative_strength_60d": relative_strength_60d,
             }
         )
 
     result = pd.DataFrame(output)
     result.attrs["valuation_percentile_min_obs"] = minimum_observations
     result.attrs["valuation_percentile_min_span_years"] = minimum_span_years
+    result.attrs["scoring_model"] = active_model
     if result.empty:
         return result
     result = result.sort_values("date").reset_index(drop=True)
     for horizon in HORIZONS:
         result[f"forward_{horizon}d"] = result["price"].shift(-horizon) / result["price"] - 1
     return result
+
+
+def simulate_smart_dca(
+    result: pd.DataFrame,
+    freq_days: int = 21,
+    weights: Optional[dict[str, float]] = None,
+) -> Optional[dict[str, Any]]:
+    """Simulate periodic Smart DCA (tier-weighted by opportunity level) vs Fixed DCA."""
+    if result is None or result.empty or "price" not in result.columns or "level" not in result.columns:
+        return None
+    if freq_days < 1:
+        raise ValueError("freq_days must be >= 1")
+    clean = result.dropna(subset=["price", "level"]).reset_index(drop=True)
+    clean = clean[clean["price"] > 0]
+    if len(clean) < 2:
+        return None
+
+    tier_weights = weights or SMART_DCA_WEIGHTS
+    fixed_invested = 0.0
+    fixed_shares = 0.0
+    smart_invested = 0.0
+    smart_shares = 0.0
+    contributions = 0
+
+    fixed_peak = 0.0
+    fixed_max_dd = 0.0
+    smart_peak = 0.0
+    smart_max_dd = 0.0
+
+    for idx, row in clean.iterrows():
+        price = float(row["price"])
+        if idx % freq_days == 0:
+            contributions += 1
+            fixed_invested += 1.0
+            fixed_shares += 1.0 / price
+            w = float(tier_weights.get(str(row["level"]), 1.0))
+            smart_invested += w
+            smart_shares += w / price
+
+        if fixed_invested > 0:
+            fixed_nav = (fixed_shares * price) / fixed_invested
+            fixed_peak = max(fixed_peak, fixed_nav)
+            if fixed_peak > 0:
+                fixed_max_dd = max(fixed_max_dd, 1.0 - fixed_nav / fixed_peak)
+        if smart_invested > 0:
+            smart_nav = (smart_shares * price) / smart_invested
+            smart_peak = max(smart_peak, smart_nav)
+            if smart_peak > 0:
+                smart_max_dd = max(smart_max_dd, 1.0 - smart_nav / smart_peak)
+
+    if fixed_invested <= 0 or smart_invested <= 0 or fixed_shares <= 0 or smart_shares <= 0:
+        return None
+    last_price = float(clean.iloc[-1]["price"])
+    fixed_value = fixed_shares * last_price
+    smart_value = smart_shares * last_price
+    fixed_return = (fixed_value / fixed_invested - 1.0) * 100.0
+    smart_return = (smart_value / smart_invested - 1.0) * 100.0
+    fixed_avg_cost = fixed_invested / fixed_shares
+    smart_avg_cost = smart_invested / smart_shares
+    cost_discount = (fixed_avg_cost - smart_avg_cost) / fixed_avg_cost * 100.0
+
+    return {
+        "contributions": contributions,
+        "fixed_invested": fixed_invested,
+        "fixed_value": fixed_value,
+        "fixed_return_pct": fixed_return,
+        "fixed_avg_cost": fixed_avg_cost,
+        "fixed_max_dd_pct": fixed_max_dd * 100.0,
+        "smart_invested": smart_invested,
+        "smart_value": smart_value,
+        "smart_return_pct": smart_return,
+        "smart_avg_cost": smart_avg_cost,
+        "smart_max_dd_pct": smart_max_dd * 100.0,
+        "excess_return_pct": smart_return - fixed_return,
+        "cost_discount_pct": cost_discount,
+    }
 
 
 def load_local_history(db_path: str, benchmark: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -431,6 +786,103 @@ def fetch_adjusted_history(
     return normalised.reset_index(drop=True)
 
 
+def fetch_nav_history(
+    asset: str,
+    end: Optional[date] = None,
+) -> pd.DataFrame:
+    """Fetch dividend-reinvested cumulative NAV + Sina ETF turnover amount (free sources)."""
+    import akshare as ak
+
+    nav = ak.fund_open_fund_info_em(symbol=asset, indicator="累计净值走势")
+    if nav is None or nav.empty:
+        raise RuntimeError(f"no cumulative NAV history returned for {asset}")
+    nav = nav.copy()
+    nav["date"] = pd.to_datetime(nav["净值日期"], errors="coerce").dt.date
+    nav["close"] = pd.to_numeric(nav["累计净值"], errors="coerce")
+    nav = nav[["date", "close"]].dropna()
+
+    try:
+        sina_df = ak.fund_etf_hist_sina(symbol=get_sina_symbol(asset))
+        if sina_df is not None and not sina_df.empty and "amount" in sina_df.columns:
+            sina_df = sina_df.copy()
+            sina_df["date"] = pd.to_datetime(sina_df["date"], errors="coerce").dt.date
+            sina_df["amount"] = pd.to_numeric(sina_df["amount"], errors="coerce")
+            nav = nav.merge(sina_df[["date", "amount"]], on="date", how="left")
+    except Exception:
+        pass
+
+    normalised = _normalise_price_frame(nav)
+    if end is not None:
+        normalised = normalised[normalised["date"] <= end]
+    normalised.attrs["price_basis"] = "nav"
+    return normalised.reset_index(drop=True)
+
+
+def fetch_market_history(symbol: str = BROAD_MARKET_SYMBOL) -> pd.DataFrame:
+    import akshare as ak
+
+    raw = ak.stock_zh_index_daily(symbol=symbol)
+    return _normalise_price_frame(raw)
+
+
+def fetch_cn10y_history_range(start_date: date, end_date: date) -> list[dict[str, Any]]:
+    import akshare as ak
+
+    from src.valuation_fetcher import normalize_bond_frame
+
+    rows: list[dict[str, Any]] = []
+    cursor = start_date
+    while cursor <= end_date:
+        chunk_end = min(cursor + timedelta(days=349), end_date)
+        raw = ak.bond_china_yield(
+            start_date=cursor.strftime("%Y%m%d"),
+            end_date=chunk_end.strftime("%Y%m%d"),
+        )
+        norm = normalize_bond_frame(raw)
+        if norm is not None and not norm.empty:
+            for _, row in norm.iterrows():
+                rows.append({"yield_date": row["日期"], "cn10y": float(row["cn10y"]), "source": "chinabond"})
+        cursor = chunk_end + timedelta(days=1)
+    return rows
+
+
+def fetch_danjuan_research_history(dj_code: str) -> list[dict[str, Any]]:
+    """Fetch free 5Y weekly PE/PB from Danjuan and approximate DY for research replay."""
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+    detail = requests.get(f"https://danjuanfunds.com/djapi/index_eva/detail/{dj_code}", headers=headers, timeout=10).json()
+    pe_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pe_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
+    pb_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pb_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
+
+    d_data = detail.get("data") or {}
+    curr_pe = _number(d_data.get("pe"))
+    curr_dy = _number(d_data.get("yeild"))
+    implied_eps_payout = (curr_pe * (curr_dy * 100.0)) if (curr_pe and curr_dy is not None) else None
+
+    pe_rows = pe_hist.get("data", {}).get("index_eva_pe_growths", [])
+    pb_rows = pb_hist.get("data", {}).get("index_eva_pb_growths", [])
+    pb_by_ts = {row["ts"]: _number(row.get("pb")) for row in pb_rows}
+
+    records: list[dict[str, Any]] = []
+    for row in pe_rows:
+        ts = row.get("ts")
+        pe_val = _number(row.get("pe"))
+        if ts is None or pe_val is None or pe_val <= 0:
+            continue
+        row_date = pd.to_datetime(ts, unit="ms", utc=True).tz_convert(SHANGHAI_TZ).date()
+        dy_est = (implied_eps_payout / pe_val) if implied_eps_payout is not None else None
+        records.append(
+            {
+                "valuation_date": row_date,
+                "pe2": pe_val,
+                "pb": pb_by_ts.get(ts),
+                "dividend_yield1": dy_est,
+                "dividend_yield2": dy_est,
+                "benchmark_name": d_data.get("name") or dj_code,
+            }
+        )
+    return records
+
+
 def _parse_cli_date(value: str) -> date:
     try:
         return date.fromisoformat(value)
@@ -438,8 +890,16 @@ def _parse_cli_date(value: str) -> date:
         raise argparse.ArgumentTypeError("date must be YYYY-MM-DD") from exc
 
 
+def _spearman(series_a: pd.Series, series_b: pd.Series) -> float:
+    pair = pd.concat([series_a, series_b], axis=1).dropna()
+    if len(pair) < 30 or pair.iloc[:, 0].nunique() < 2 or pair.iloc[:, 1].nunique() < 2:
+        return float("nan")
+    return float(pair.iloc[:, 0].rank().corr(pair.iloc[:, 1].rank()))
+
+
 def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
-    print(f"Replay technical price basis: {price_adjust.upper()}")
+    model_name = str(result.attrs.get("scoring_model", "v1")).upper()
+    print(f"Replay technical price basis: {price_adjust.upper()} (model={model_name})")
     if price_adjust == "qfq":
         print("WARNING: qfq historical prices are restated after corporate actions")
     if result.empty:
@@ -490,9 +950,13 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
         print(f"{label:<7} {result['score'].quantile(quantile):.2f}")
     print(f"{'max':<7} {result['score'].max():.2f}")
 
+    is_v2 = model_name == "V2" and all(c in result.columns for c in V2_COMPONENT_COLUMNS)
+    comp_columns = list(V2_COMPONENT_COLUMNS if is_v2 else COMPONENT_COLUMNS)
+    comp_maximums = V2_COMPONENT_MAXIMUMS if is_v2 else COMPONENT_MAXIMUMS
+
     print("\nComponent correlations (Pearson / Spearman):")
-    pearson = result[list(COMPONENT_COLUMNS)].corr(method="pearson")
-    spearman = result[list(COMPONENT_COLUMNS)].rank().corr(method="pearson")
+    pearson = result[comp_columns].corr(method="pearson")
+    spearman = result[comp_columns].rank().corr(method="pearson")
     print("Pearson:")
     print(pearson.to_string(float_format=lambda value: f"{value:.3f}"))
     print("Spearman:")
@@ -531,20 +995,83 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
         print(f"score >= {threshold}: {count} ({count / len(result) * 100:.1f}%)")
 
     print("\nComponent sensitivity:")
-    for column in COMPONENT_COLUMNS:
+    for column in comp_columns:
+        if column not in result.columns:
+            continue
         values = result[column]
-        maximum = COMPONENT_MAXIMUMS[column]
+        maximum = comp_maximums[column]
         print(
             f"{column}: mean={values.mean():.2f}, median={values.median():.2f}, "
             f"std={values.std():.2f}, zero={values.eq(0).mean() * 100:.1f}%, "
             f"max={values.eq(maximum).mean() * 100:.1f}%"
         )
 
+    factor_specs = [
+        ("total_score", "Total Score", 1.0),
+        ("dividend_yield_used", "Dividend Yield", 1.0),
+        ("dividend_bond_spread", "DY - CN10Y Spread", 1.0),
+        ("dividend_bond_ratio", "DY / CN10Y Ratio", 1.0),
+        ("pb", "PB (inverted)", -1.0),
+        ("ma200_deviation", "MA200 Dev (inverted)", -1.0),
+        ("drawdown_52w", "52w Drawdown", 1.0),
+        ("ma60_deviation", "MA60 Dev (inverted)", -1.0),
+        ("rsi14", "RSI14 (inverted)", -1.0),
+        ("rsi6", "RSI6 (inverted)", -1.0),
+        ("crowding_ratio", "Crowding (inverted)", -1.0),
+        ("relative_strength_60d", "RelStrength60 (inv)", -1.0),
+    ]
+    ic_rows = []
+    for col, label, sign in factor_specs:
+        if col not in result.columns or result[col].dropna().shape[0] < 30:
+            continue
+        ics = [_spearman(result[col] * sign, result[f"forward_{h}d"]) for h in HORIZONS]
+        ic_rows.append((label, ics))
+    if ic_rows:
+        print("\nFactor Spearman IC (+21d / +63d / +126d / +252d):")
+        print(f"{'Factor':<22} " + " ".join(f"{f'+{h}d':>8}" for h in HORIZONS))
+        for label, ics in ic_rows:
+            vals = " ".join(f"{v:>8.3f}" if pd.notna(v) else f"{'N/A':>8}" for v in ics)
+            print(f"{label:<22} {vals}")
+
+    dca = simulate_smart_dca(result)
+    if dca is not None:
+        print("\nSmart DCA vs Fixed DCA (every 21 trading days):")
+        print(
+            f"Contributions={dca['contributions']} | "
+            f"Fixed Return={dca['fixed_return_pct']:.2f}% (AvgCost={dca['fixed_avg_cost']:.4f}, MaxDD={dca['fixed_max_dd_pct']:.2f}%) | "
+            f"Smart Return={dca['smart_return_pct']:.2f}% (AvgCost={dca['smart_avg_cost']:.4f}, MaxDD={dca['smart_max_dd_pct']:.2f}%) | "
+            f"Excess={dca['excess_return_pct']:+.2f}pp, CostDiscount={dca['cost_discount_pct']:+.2f}%"
+        )
+
+
+def print_comparison_report(v1_result: pd.DataFrame, v2_result: pd.DataFrame) -> None:
+    print("\n================ V1 vs V2 Empirical Comparison ================")
+    for name, res in (("V1", v1_result), ("V2", v2_result)):
+        if res.empty:
+            print(f"{name}: no observations")
+            continue
+        ics = [_spearman(res["total_score"], res[f"forward_{h}d"]) for h in HORIZONS]
+        ic_str = " ".join(f"+{h}d={v:.3f}" if pd.notna(v) else f"+{h}d=N/A" for h, v in zip(HORIZONS, ics))
+        dca = simulate_smart_dca(res)
+        dca_str = (
+            f"SmartReturn={dca['smart_return_pct']:.2f}% (vs Fixed {dca['fixed_return_pct']:.2f}%, "
+            f"Excess={dca['excess_return_pct']:+.2f}pp, CostDisc={dca['cost_discount_pct']:+.2f}%)"
+            if dca
+            else "SmartDCA=N/A"
+        )
+        print(f"{name}: N={len(res)} | TotalScore IC: {ic_str}")
+        print(f"    {dca_str}")
+        high = res[res["level"].isin(["MODERATE", "STRONG", "RARE"])]
+        if not high.empty:
+            med_252 = high["forward_252d"].dropna().median() * 100 if high["forward_252d"].notna().any() else float("nan")
+            pos_252 = high["forward_252d"].dropna().gt(0).mean() * 100 if high["forward_252d"].notna().any() else float("nan")
+            print(f"    High-level (>=MODERATE) N={len(high)} ({len(high)/len(res)*100:.1f}%): +252d median={med_252:.2f}%, positive={pos_252:.1f}%")
+
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Replay frozen V1 Dividend Opportunity scoring")
-    parser.add_argument("--asset", required=True, help="ETF/asset code, e.g. 515180")
-    parser.add_argument("--benchmark", required=True, help="CSI benchmark code, e.g. 000922")
+    parser = argparse.ArgumentParser(description="Replay Dividend Opportunity scoring (V1/V2)")
+    parser.add_argument("--asset", required=True, help="ETF/asset code, e.g. 515180 or 008163")
+    parser.add_argument("--benchmark", required=True, help="Benchmark code, e.g. 000922 or SPCLLHCP")
     parser.add_argument("--start", type=_parse_cli_date)
     parser.add_argument("--end", type=_parse_cli_date)
     parser.add_argument(
@@ -552,6 +1079,27 @@ def build_parser() -> argparse.ArgumentParser:
         choices=PRICE_ADJUSTMENTS,
         default="hfq",
         help="historical replay price basis (default: hfq)",
+    )
+    parser.add_argument(
+        "--price-source",
+        choices=PRICE_SOURCES,
+        default="etf",
+        help="price history source: etf (default), nav (cumulative NAV + Sina volume), or auto",
+    )
+    parser.add_argument(
+        "--model",
+        choices=MODEL_CHOICES,
+        default="v1",
+        help="scoring model to replay: v1 (default), v2, or compare",
+    )
+    parser.add_argument(
+        "--include-market",
+        action="store_true",
+        help="fetch free Sina CSI 300 history for relative strength calculation",
+    )
+    parser.add_argument(
+        "--danjuan-code",
+        help="optional Danjuan index code (e.g. SH000922, CSIH30269) for 5Y research replay",
     )
     parser.add_argument("--db", default=os.getenv("DB_FILE", "rules.db"))
     parser.add_argument("--csv", help="write replay rows to this CSV path")
@@ -564,29 +1112,71 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("--start must not be after --end", file=sys.stderr)
         return 2
     try:
-        valuation_rows, bond_rows = load_local_history(args.db, args.benchmark)
+        if args.danjuan_code:
+            valuation_rows = fetch_danjuan_research_history(args.danjuan_code)
+            print(f"Research mode: loaded {len(valuation_rows)} Danjuan rows for {args.danjuan_code} (DY estimated via PE*payout)")
+            if valuation_rows:
+                first_d = min(r["valuation_date"] for r in valuation_rows)
+                last_d = max(r["valuation_date"] for r in valuation_rows)
+                bond_rows = fetch_cn10y_history_range(first_d - timedelta(days=7), last_d)
+            else:
+                bond_rows = []
+        else:
+            valuation_rows, bond_rows = load_local_history(args.db, args.benchmark)
+
         normalised_valuations = _normalise_valuations(valuation_rows)
         if not normalised_valuations:
             print_report(pd.DataFrame(), args.price_adjust)
             return 0
         earliest = normalised_valuations[0]["date"]
-        prices = fetch_adjusted_history(
-            args.asset,
-            args.start,
-            args.end,
-            earliest,
-            args.price_adjust,
-        )
-        result = replay_scores(
-            prices,
-            valuation_rows,
-            bond_rows,
-            start=args.start,
-            end=args.end,
-        )
+        preset = get_asset_preset(args.asset)
+        pricing_asset = preset.pricing_asset_code if preset else args.asset
+        if pricing_asset != args.asset:
+            print(f"Asset {args.asset} mapped to pricing proxy {pricing_asset}")
+
+        if args.price_source == "nav":
+            prices = fetch_nav_history(pricing_asset, args.end)
+        elif args.price_source == "auto":
+            try:
+                prices = fetch_adjusted_history(
+                    pricing_asset, args.start, args.end, earliest, args.price_adjust
+                )
+            except Exception as exc:
+                print(f"ETF history unavailable ({exc}); falling back to cumulative NAV + Sina volume")
+                prices = fetch_nav_history(pricing_asset, args.end)
+        else:
+            prices = fetch_adjusted_history(
+                pricing_asset,
+                args.start,
+                args.end,
+                earliest,
+                args.price_adjust,
+            )
+
+        market_prices = fetch_market_history() if args.include_market else None
+        replay_kwargs = {
+            "start": args.start,
+            "end": args.end,
+            "market_prices": market_prices,
+        }
+        if args.danjuan_code:
+            # Weekly Danjuan observations (~52/year): adapt obs maturity for research mode.
+            replay_kwargs["minimum_observations"] = 104
+
+        if args.model == "compare":
+            v1_result = replay_scores(prices, valuation_rows, bond_rows, scoring_model="v1", **replay_kwargs)
+            v2_result = replay_scores(prices, valuation_rows, bond_rows, scoring_model="v2", **replay_kwargs)
+            print_report(v1_result, args.price_adjust)
+            print("\n" + "-" * 60)
+            print_report(v2_result, args.price_adjust)
+            print_comparison_report(v1_result, v2_result)
+            result = v2_result
+        else:
+            result = replay_scores(prices, valuation_rows, bond_rows, scoring_model=args.model, **replay_kwargs)
+            print_report(result, args.price_adjust)
+
         if args.csv:
             result.to_csv(args.csv, index=False)
-        print_report(result, args.price_adjust)
         return 0
     except (FileNotFoundError, sqlite3.Error, RuntimeError, ValueError) as exc:
         print(f"replay failed: {exc}", file=sys.stderr)

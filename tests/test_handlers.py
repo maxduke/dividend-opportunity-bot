@@ -440,3 +440,70 @@ def test_addop_invalid_args_reply_immediately_without_background_task(monkeypatc
 
     assert "命令格式错误" in reply.await_args.args[0]
     submit.assert_not_awaited()
+
+
+def test_addop_preset_008163_shorthand_uses_515450_proxy_and_spcllhcp_benchmark(monkeypatch):
+    from src import handlers
+
+    reply = AsyncMock()
+    sent_message = SimpleNamespace(edit_text=AsyncMock())
+    reply.return_value = sent_message
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=9),
+        message=SimpleNamespace(reply_text=reply),
+    )
+    context = SimpleNamespace(args=["008163", "70"], bot_data={})
+    db_results = iter([None, {"daily_briefing_enabled": 1}])
+    snapshot = SimpleNamespace(total_score=68, level="MODERATE", snapshot_at="2026-11-30T14:50:00+08:00")
+    save = Mock()
+    writes = []
+
+    def fake_db_execute(query, *args, **kwargs):
+        if query.lstrip().startswith("SELECT"):
+            return next(db_results)
+        writes.append((query, args[0]))
+        return 11 if kwargs.get("return_lastrowid") else None
+
+    quote_mock = AsyncMock(return_value=SimpleNamespace(price=1.49))
+    val_mock = AsyncMock(return_value={"dividend_yield2": 4.68, "benchmark_name": "标普中国A股大盘红利低波50"})
+    eval_mock = AsyncMock(return_value=snapshot)
+
+    monkeypatch.setattr(handlers, "db_execute", fake_db_execute)
+    monkeypatch.setattr(handlers, "_fetch_single_realtime_quote", quote_mock)
+    monkeypatch.setattr(handlers, "get_cached_valuation", val_mock)
+    monkeypatch.setattr(handlers, "backfill_cn10y", AsyncMock())
+    monkeypatch.setattr(handlers, "evaluate_opportunity", eval_mock)
+    monkeypatch.setattr(handlers, "save_opportunity_snapshot", save)
+    monkeypatch.setattr(handlers, "is_whitelisted", lambda uid: True)
+
+    asyncio.run(handlers._add_opportunity_rule(update, context, tuple(context.args)))
+
+    quote_mock.assert_awaited_once_with("515450")
+    val_mock.assert_awaited_once_with("SPCLLHCP", context.bot_data)
+    draft = eval_mock.await_args.args[0]
+    assert draft["asset_code"] == "008163"
+    assert draft["pricing_asset_code"] == "515450"
+    assert draft["benchmark_code"] == "SPCLLHCP"
+    assert draft["min_score"] == 70.0
+    insert_params = writes[0][1]
+    assert insert_params[1] == "008163"
+    assert insert_params[2] == "南方标普红利低波50ETF联接A"
+    assert insert_params[3] == "515450"
+    assert insert_params[4] == "SPCLLHCP"
+    assert insert_params[6] == 70.0
+    text = sent_message.edit_text.await_args.args[0]
+    assert "008163" in text and "515450" in text and "SPCLLHCP" in text
+    assert "预设资产—估值基准配对" in text
+
+
+def test_addop_accepts_alphanumeric_csi_benchmark_code(monkeypatch):
+    from src import handlers
+
+    monkeypatch.setattr(handlers, "db_execute", Mock(return_value=None))
+    validated = handlers._validate_addop_args(9, ("512890", "h30269", "65"))
+    assert not isinstance(validated, str)
+    assert validated[:4] == ("512890", "512890", "H30269", 65.0)
+
+    validated_preset = handlers._validate_addop_args(9, ("008163",))
+    assert not isinstance(validated_preset, str)
+    assert validated_preset[:3] == ("008163", "515450", "SPCLLHCP")

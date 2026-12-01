@@ -5,21 +5,27 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from bisect import bisect_right
+from collections import Counter
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
 
 import akshare as ak
 import pandas as pd
+import requests
 
 from .config import (
     BOND_CACHE_HOURS,
+    ETF_HOLDINGS_CACHE_DAYS,
     REQUEST_INTERVAL_SECONDS,
     VALUATION_CACHE_HOURS,
 )
 from .data_fetcher import _call_akshare, _run_with_retries
-from .database import db_execute, db_executemany
+from .database import db_execute, db_executemany, replace_etf_holdings
+from .presets import BenchmarkMeta, get_benchmark_meta
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +72,12 @@ def normalize_csi_valuation(frame: pd.DataFrame, benchmark_code: str) -> Optiona
         if column not in result.columns:
             result[column] = None
         result[column] = result[column].map(_as_number)
+    if "pb" in result.columns:
+        result["pb"] = result["pb"].map(_as_number)
+    elif "市净率" in result.columns:
+        result["pb"] = result["市净率"].map(_as_number)
+    else:
+        result["pb"] = None
     if "benchmark_name" in result.columns:
         result["benchmark_name"] = result["benchmark_name"].where(result["benchmark_name"].notna(), None)
     elif "指数中文简称" in result.columns:
@@ -94,6 +106,8 @@ def persist_valuation_rows(
     benchmark_code: str,
     frame: Optional[pd.DataFrame],
     fetched_at: Optional[datetime] = None,
+    source: str = "csindex",
+    overwrite_existing: bool = True,
 ) -> int:
     frame = normalize_csi_valuation(frame, benchmark_code) if frame is not None else None
     if frame is None or frame.empty:
@@ -101,6 +115,7 @@ def persist_valuation_rows(
     fetched = (fetched_at or _now()).isoformat()
     rows = []
     for _, row in frame.iterrows():
+        row_source = row.get("source") if "source" in frame.columns and pd.notna(row.get("source")) else source
         rows.append(
             (
                 str(benchmark_code),
@@ -108,22 +123,472 @@ def persist_valuation_rows(
                 row.get("benchmark_name"),
                 row.get("市盈率1"),
                 row.get("市盈率2"),
+                row.get("pb"),
                 row.get("股息率1"),
                 row.get("股息率2"),
-                "csindex",
+                str(row_source),
                 fetched,
             )
         )
-    db_executemany(
-        """
-        INSERT OR REPLACE INTO benchmark_valuation_snapshots (
-            benchmark_code, valuation_date, benchmark_name, pe1, pe2,
-            dividend_yield1, dividend_yield2, source, fetched_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        rows,
-    )
+    if overwrite_existing:
+        db_executemany(
+            """
+            INSERT INTO benchmark_valuation_snapshots (
+                benchmark_code, valuation_date, benchmark_name, pe1, pe2, pb,
+                dividend_yield1, dividend_yield2, source, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(benchmark_code, valuation_date) DO UPDATE SET
+                benchmark_name = COALESCE(excluded.benchmark_name, benchmark_valuation_snapshots.benchmark_name),
+                pe1 = COALESCE(excluded.pe1, benchmark_valuation_snapshots.pe1),
+                pe2 = COALESCE(excluded.pe2, benchmark_valuation_snapshots.pe2),
+                pb = COALESCE(excluded.pb, benchmark_valuation_snapshots.pb),
+                dividend_yield1 = COALESCE(excluded.dividend_yield1, benchmark_valuation_snapshots.dividend_yield1),
+                dividend_yield2 = COALESCE(excluded.dividend_yield2, benchmark_valuation_snapshots.dividend_yield2),
+                source = excluded.source,
+                fetched_at = excluded.fetched_at
+            """,
+            rows,
+        )
+    else:
+        db_executemany(
+            """
+            INSERT INTO benchmark_valuation_snapshots (
+                benchmark_code, valuation_date, benchmark_name, pe1, pe2, pb,
+                dividend_yield1, dividend_yield2, source, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(benchmark_code, valuation_date) DO UPDATE SET
+                benchmark_name = COALESCE(excluded.benchmark_name, benchmark_valuation_snapshots.benchmark_name),
+                pe1 = excluded.pe1,
+                pe2 = excluded.pe2,
+                pb = excluded.pb,
+                dividend_yield1 = excluded.dividend_yield1,
+                dividend_yield2 = excluded.dividend_yield2,
+                source = excluded.source,
+                fetched_at = excluded.fetched_at
+            WHERE benchmark_valuation_snapshots.source = 'csv_import'
+            """,
+            rows,
+        )
     return len(rows)
+
+
+_QUARTER_RE = re.compile(r"(\d{4})\D+(\d+)")
+_STOCK_CODE_RE = re.compile(r"^[0-9]{6}$")
+
+
+def _quarter_sort_key(quarter: str) -> tuple[int, int, str]:
+    match = _QUARTER_RE.search(str(quarter))
+    if match:
+        return int(match.group(1)), int(match.group(2)), str(quarter)
+    return 0, 0, str(quarter)
+
+
+def select_full_holdings_quarter(frame: Optional[pd.DataFrame]) -> Optional[tuple[str, pd.DataFrame]]:
+    """Select the latest full-portfolio report (>=80% total weight), or latest quarter fallback."""
+    if frame is None or frame.empty:
+        return None
+    required = ("季度", "股票代码", "占净值比例")
+    if any(column not in frame.columns for column in required):
+        return None
+
+    work = frame.copy()
+    work["stock_code"] = work["股票代码"].astype(str).str.strip()
+    work = work[work["stock_code"].map(lambda c: bool(_STOCK_CODE_RE.fullmatch(c)))]
+    work["weight"] = work["占净值比例"].map(_as_number)
+    work = work.dropna(subset=["weight"])
+    work = work[work["weight"] > 0]
+    work["report_quarter"] = work["季度"].astype(str).str.strip()
+    work = work[work["report_quarter"] != ""]
+    if work.empty:
+        return None
+
+    if "股票名称" in work.columns:
+        work["stock_name"] = work["股票名称"].where(work["股票名称"].notna(), None)
+    else:
+        work["stock_name"] = None
+
+    quarter_sums = work.groupby("report_quarter", as_index=False)["weight"].sum()
+    quarter_sums["sort_key"] = quarter_sums["report_quarter"].map(_quarter_sort_key)
+    full_quarters = quarter_sums[quarter_sums["weight"] >= 80.0]
+    candidates = full_quarters if not full_quarters.empty else quarter_sums
+    chosen_quarter = candidates.sort_values("sort_key").iloc[-1]["report_quarter"]
+
+    selected = work[work["report_quarter"] == chosen_quarter]
+    aggregated = (
+        selected.groupby("stock_code", as_index=False)
+        .agg({"stock_name": "first", "weight": "sum"})
+        .sort_values("weight", ascending=False)
+        .reset_index(drop=True)
+    )
+    return str(chosen_quarter), aggregated
+
+
+def get_cached_etf_holdings(etf_code: str) -> list[dict]:
+    rows = (
+        db_execute(
+            """
+            SELECT etf_code, report_quarter, stock_code, stock_name, weight, fetched_at
+            FROM etf_holdings_cache
+            WHERE etf_code = ?
+            ORDER BY weight DESC
+            """,
+            (str(etf_code),),
+            fetchall=True,
+        )
+        or []
+    )
+    return [dict(row) for row in rows]
+
+
+def persist_etf_holdings(
+    etf_code: str,
+    quarter: str,
+    holdings_df: Optional[pd.DataFrame],
+    fetched_at: Optional[datetime] = None,
+) -> int:
+    if holdings_df is None or holdings_df.empty:
+        return 0
+    fetched = (fetched_at or _now()).isoformat()
+    code = str(etf_code)
+    rows = [
+        (
+            code,
+            str(quarter),
+            str(row["stock_code"]),
+            row.get("stock_name"),
+            float(row["weight"]),
+            fetched,
+        )
+        for _, row in holdings_df.iterrows()
+    ]
+    replace_etf_holdings(code, rows)
+    return len(rows)
+
+
+async def fetch_etf_holdings(etf_code: str) -> list[dict]:
+    code = str(etf_code)
+    cached = get_cached_etf_holdings(code)
+    if cached and _cache_is_fresh(cached[0], ETF_HOLDINGS_CACHE_DAYS * 24.0):
+        return cached
+
+    async def _fetch_year(year: int) -> Optional[pd.DataFrame]:
+        async def operation():
+            try:
+                return await _call_akshare(
+                    ak.fund_portfolio_hold_em,
+                    symbol=code,
+                    date=str(year),
+                    use_proxy=False,
+                )
+            except Exception as exc:
+                logger.warning("[VALUATION] 获取ETF持仓失败(%s, %s): %s", code, year, exc)
+                return None
+
+        return await _run_with_retries(operation, f"获取ETF持仓({code}, {year})")
+
+    current_year = _now().year
+    df_curr = await _fetch_year(current_year)
+    selection = select_full_holdings_quarter(df_curr)
+    if selection is None or float(selection[1]["weight"].sum()) < 80.0:
+        df_prev = await _fetch_year(current_year - 1)
+        frames = [df for df in (df_prev, df_curr) if df is not None and not df.empty]
+        if frames:
+            selection = select_full_holdings_quarter(pd.concat(frames, ignore_index=True))
+
+    if selection is not None:
+        quarter, holdings_df = selection
+        persist_etf_holdings(code, quarter, holdings_df)
+        logger.info(
+            "[VALUATION] ETF %s 持仓已缓存: %s (%s 只成分股, 权重合计 %.2f%%)",
+            code,
+            quarter,
+            len(holdings_df),
+            float(holdings_df["weight"].sum()),
+        )
+        return get_cached_etf_holdings(code)
+
+    if cached:
+        logger.warning("[VALUATION] ETF %s 持仓刷新失败，降级使用本地缓存(%s)", code, cached[0]["report_quarter"])
+        return cached
+    return []
+
+
+def _to_tencent_symbol(stock_code: str) -> Optional[str]:
+    code = str(stock_code).strip()
+    if not _STOCK_CODE_RE.fullmatch(code):
+        return None
+    if code.startswith("92") or code.startswith(("4", "8")):
+        return f"bj{code}"
+    if code.startswith(("6", "5", "9")):
+        return f"sh{code}"
+    if code.startswith(("0", "3", "1", "2")):
+        return f"sz{code}"
+    return None
+
+
+def _parse_tencent_date(raw_value: str) -> Optional[date]:
+    text = str(raw_value or "").strip()
+    if len(text) < 8 or not text[:8].isdigit():
+        return None
+    try:
+        return datetime.strptime(text[:8], "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def parse_tencent_quote_payload(text: str) -> dict[str, dict]:
+    """Parse Tencent qt.gtimg.cn batch quote payload into symbol-indexed dicts."""
+    quotes: dict[str, dict] = {}
+    if not text:
+        return quotes
+    for line in str(text).splitlines():
+        if '="' not in line:
+            continue
+        left, right = line.split('="', 1)
+        symbol = left.replace("v_", "").strip()
+        payload = right.rsplit('"', 1)[0]
+        parts = payload.split("~")
+        if len(parts) <= 64 or not symbol:
+            continue
+        quotes[symbol] = {
+            "price": _as_number(parts[3]),
+            "pe_ttm": _as_number(parts[39]),
+            "pb": _as_number(parts[46]),
+            "dy_ttm": _as_number(parts[64]),
+            "date": _parse_tencent_date(parts[30]),
+        }
+    return quotes
+
+
+def _fetch_tencent_batch_quotes_sync(symbols: list[str], timeout: float = 10.0) -> str:
+    """Fetch Tencent batch quotes in chunks; top-level picklable for worker isolation."""
+    if not symbols:
+        return ""
+    chunks = []
+    for offset in range(0, len(symbols), 60):
+        batch = ",".join(symbols[offset : offset + 60])
+        response = requests.get(f"https://qt.gtimg.cn/q={batch}", timeout=timeout)
+        response.raise_for_status()
+        chunks.append(response.text)
+    return "\n".join(chunks)
+
+
+def compute_weighted_valuation(
+    holdings: list[dict],
+    quotes: dict[str, dict],
+    benchmark_code: str,
+    benchmark_name: str,
+) -> Optional[pd.DataFrame]:
+    """Compute portfolio-weighted DY and harmonic PE/PB from constituent quotes."""
+    if not holdings or not quotes:
+        return None
+
+    w_dy = s_dy = 0.0
+    w_pe = s_ep = 0.0
+    w_pb = s_bp = 0.0
+    dates: list[date] = []
+
+    for holding in holdings:
+        symbol = _to_tencent_symbol(holding.get("stock_code", ""))
+        weight = _as_number(holding.get("weight"))
+        if not symbol or weight is None or weight <= 0:
+            continue
+        quote = quotes.get(symbol)
+        if not quote:
+            continue
+        if quote.get("date") is not None:
+            dates.append(quote["date"])
+        dy = quote.get("dy_ttm")
+        if dy is not None and dy >= 0:
+            w_dy += weight
+            s_dy += weight * dy
+        pe = quote.get("pe_ttm")
+        if pe is not None and pe > 0:
+            w_pe += weight
+            s_ep += weight / pe
+        pb = quote.get("pb")
+        if pb is not None and pb > 0:
+            w_pb += weight
+            s_bp += weight / pb
+
+    if w_dy < 50.0 or not dates:
+        logger.warning(
+            "[VALUATION] %s 持仓加权估值覆盖不足: 有效股息率权重=%.2f%%, 有效日期数=%s",
+            benchmark_code,
+            w_dy,
+            len(dates),
+        )
+        return None
+
+    # Mode of constituent trade dates, breaking ties in favor of the latest date.
+    counts = Counter(dates)
+    valuation_date = max(counts, key=lambda d: (counts[d], d))
+    dy_val = round(s_dy / w_dy, 4)
+    pe_val = round(w_pe / s_ep, 4) if s_ep > 0 else None
+    pb_val = round(w_pb / s_bp, 4) if s_bp > 0 else None
+
+    return pd.DataFrame(
+        [
+            {
+                "日期": valuation_date,
+                "benchmark_code": str(benchmark_code),
+                "benchmark_name": benchmark_name,
+                "市盈率1": pe_val,
+                "市盈率2": pe_val,
+                "pb": pb_val,
+                "股息率1": dy_val,
+                "股息率2": dy_val,
+            }
+        ]
+    )
+
+
+async def fetch_etf_holdings_valuation(meta: BenchmarkMeta) -> Optional[pd.DataFrame]:
+    if not meta.valuation_etf_code:
+        return None
+    holdings = await fetch_etf_holdings(meta.valuation_etf_code)
+    if not holdings:
+        return None
+    symbols = [
+        sym
+        for row in holdings
+        if (sym := _to_tencent_symbol(row.get("stock_code", ""))) is not None
+    ]
+    if not symbols:
+        return None
+
+    async def operation():
+        try:
+            return await _call_akshare(
+                _fetch_tencent_batch_quotes_sync,
+                symbols,
+                use_proxy=False,
+            )
+        except Exception as exc:
+            logger.warning("[VALUATION] 获取持仓估值行情失败(%s): %s", meta.benchmark_code, exc)
+            return None
+
+    payload = await _run_with_retries(operation, f"获取持仓估值行情({meta.benchmark_code})")
+    if not payload:
+        return None
+    quotes = parse_tencent_quote_payload(payload)
+    return compute_weighted_valuation(holdings, quotes, meta.benchmark_code, meta.benchmark_name)
+
+
+async def _enrich_csi_frame_with_pb(
+    frame: pd.DataFrame,
+    meta: BenchmarkMeta,
+) -> pd.DataFrame:
+    """Fill missing latest PB on CSI valuation rows using representative ETF holdings."""
+    if frame.empty or not meta.valuation_etf_code:
+        return frame
+    if "pb" in frame.columns and pd.notna(frame["pb"].iloc[-1]):
+        return frame
+    try:
+        etf_frame = await fetch_etf_holdings_valuation(meta)
+    except Exception as exc:
+        logger.warning("[VALUATION] %s 补充持仓 PB 失败: %s", meta.benchmark_code, exc)
+        return frame
+    if etf_frame is None or etf_frame.empty or "pb" not in etf_frame.columns:
+        return frame
+    etf_pb = _as_number(etf_frame["pb"].iloc[-1])
+    raw_date = etf_frame["日期"].iloc[-1] if "日期" in etf_frame.columns else None
+    etf_date = raw_date.date() if isinstance(raw_date, pd.Timestamp) else raw_date
+    if etf_pb is None or not isinstance(etf_date, date):
+        return frame
+
+    result = frame.copy()
+    if "pb" not in result.columns:
+        result["pb"] = None
+    row_dates = result["日期"].map(lambda d: d.date() if isinstance(d, pd.Timestamp) else d)
+    matched = row_dates == etf_date
+    if matched.any():
+        result.loc[matched, "pb"] = etf_pb
+        return result
+    valid_dates = [d for d in row_dates if isinstance(d, date)]
+    if valid_dates:
+        latest_date = max(valid_dates)
+        if abs((etf_date - latest_date).days) <= 3:
+            result.loc[row_dates == latest_date, "pb"] = etf_pb
+    return result
+
+
+async def fetch_benchmark_valuation(benchmark_code: str) -> tuple[Optional[pd.DataFrame], str]:
+    """Fetch benchmark valuation from its configured source adapter."""
+    meta = get_benchmark_meta(benchmark_code)
+    if meta is not None and meta.valuation_source == "etf_holdings":
+        return await fetch_etf_holdings_valuation(meta), "etf_holdings"
+    frame = await fetch_csi_valuation(benchmark_code)
+    if (
+        isinstance(frame, pd.DataFrame)
+        and not frame.empty
+        and meta is not None
+        and meta.valuation_etf_code
+    ):
+        frame = await _enrich_csi_frame_with_pb(frame, meta)
+    return frame, "csindex"
+
+
+def import_valuation_csv(
+    csv_path: str | Path,
+    benchmark_code: str,
+    benchmark_name: Optional[str] = None,
+    decimal_yield: bool = False,
+    overwrite: bool = False,
+) -> int:
+    """Import historical index valuation rows from CSV into benchmark_valuation_snapshots."""
+    frame = pd.read_csv(csv_path)
+    if frame.empty:
+        return 0
+
+    col_lookup = {str(col).strip().lower(): col for col in frame.columns}
+
+    def pick(*aliases: str) -> Optional[str]:
+        for alias in aliases:
+            found = col_lookup.get(alias.lower())
+            if found is not None:
+                return found
+        return None
+
+    date_col = pick("valuation_date", "date", "日期")
+    dy2_col = pick("dividend_yield2", "dividend_yield", "股息率2", "股息率", "dy")
+    if date_col is None or dy2_col is None:
+        raise ValueError("CSV 必须包含日期列（date/日期/valuation_date）和股息率列（dividend_yield/股息率/dy）")
+
+    dy1_col = pick("dividend_yield1", "股息率1") or dy2_col
+    pe2_col = pick("pe2", "pe", "pe_ttm", "市盈率2", "市盈率")
+    pe1_col = pick("pe1", "市盈率1") or pe2_col
+    pb_col = pick("pb", "市净率")
+
+    def parse_dy(value):
+        num = _as_number(value)
+        if num is None:
+            return None
+        return num * 100.0 if decimal_yield else num
+
+    code = str(benchmark_code).strip().upper()
+    meta = get_benchmark_meta(code)
+    resolved_name = benchmark_name or (meta.benchmark_name if meta else None)
+    data = pd.DataFrame(
+        {
+            "日期": frame[date_col],
+            "benchmark_name": resolved_name,
+            "市盈率1": frame[pe1_col].map(_as_number) if pe1_col else None,
+            "市盈率2": frame[pe2_col].map(_as_number) if pe2_col else None,
+            "pb": frame[pb_col].map(_as_number) if pb_col else None,
+            "股息率1": frame[dy1_col].map(parse_dy),
+            "股息率2": frame[dy2_col].map(parse_dy),
+        }
+    )
+    data = data.dropna(subset=["日期", "股息率2"])
+    if data.empty:
+        return 0
+    return persist_valuation_rows(
+        code,
+        data,
+        source="csv_import",
+        overwrite_existing=overwrite,
+    )
 
 
 def get_latest_valuation(benchmark_code: str):
@@ -200,7 +665,7 @@ def _failure_is_fresh(failed_at) -> bool:
 async def get_cached_valuation(benchmark_code: str, bot_data: dict):
     lock = bot_data.setdefault(VALUATION_CACHE_LOCK_KEY, asyncio.Lock())
     async with lock:
-        code = str(benchmark_code)
+        code = str(benchmark_code).strip().upper()
         failures = bot_data.setdefault(VALUATION_FAILURE_CACHE_KEY, {})
         latest = get_latest_valuation(code)
         if _cache_is_fresh(latest, VALUATION_CACHE_HOURS):
@@ -209,11 +674,11 @@ async def get_cached_valuation(benchmark_code: str, bot_data: dict):
         if _failure_is_fresh(failures.get(code)):
             return latest
 
-        frame = await fetch_csi_valuation(code)
+        frame, source = await fetch_benchmark_valuation(code)
         if frame is not None:
             failures.pop(code, None)
-            count = persist_valuation_rows(code, frame)
-            logger.info("[VALUATION] %s 保存 %s 条中证估值记录", code, count)
+            count = persist_valuation_rows(code, frame, source=source)
+            logger.info("[VALUATION] %s 保存 %s 条估值记录 (source=%s)", code, count, source)
         else:
             failures[code] = _now()
             logger.warning("[VALUATION] %s 刷新失败，使用本地已有估值（如有）", code)

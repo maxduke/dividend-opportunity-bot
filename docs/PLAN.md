@@ -41,9 +41,14 @@ PR [#13](https://github.com/maxduke/dividend-opportunity-bot/pull/13)，合并�
 
 本轮 PR 的 CI、review 和合并状态以 GitHub 为准。
 
+## 第四轮：008163 接入、多估值源与 V2 可回测指标体系 — 已实现
+
+- [x] 新增 `src/presets.py` 预设注册表与场外联接代理映射（支持 `/addop 008163 [score]`，展示 `008163`，行情/技术使用 `515450` qfq）。
+- [x] 免费非中证估值源适配器（目标 ETF 全持仓 + 腾讯批量估值计算股息率 / 调和 PE / PB）与历史估值 CSV 导入脚本 `scripts/import_valuation_csv.py`。
+- [x] V2 多维增强评分模型（`SCORING_MODEL=v1|v2`）：新增股债比值、PB 估值与 PE/PB 分位、MA60 偏离、RSI14、20/120 日量比拥挤度与过热门控、相对沪深 300 60 日强弱，以及评分变化归因。
+- [x] 升级 `scripts/analyze_scoring.py` 支持 V1 vs V2 实证回测、因子 Spearman IC 与 Smart DCA 对比。
+
 ## 后续待办
 
-- 分数变化解释和运行状态查询。
-- 经核实的资产—基准配对辅助。
 - 数据库自动备份及恢复验证。
 - 上游永久阻塞时的进程隔离与恢复。

@@ -23,7 +23,7 @@
 
 ### Opportunity Monitor 命令
 
-- `/addop <asset_code> <benchmark_code> [min_score]` - 添加机会监控；例如 `/addop 515180 000922 70`。
+- `/addop <asset_code> [benchmark_code] [min_score]` - 添加机会监控；例如 `/addop 515180 000922 70`，或直接使用内置预设 `/addop 008163` / `/addop 008163 70`（支持场外联接基金自动映射目标 ETF 行情代理，支持 `SPCLLHCP`、`H30269` 等非纯数字基准代码）。
 - `/delop <id>` - 确认后删除机会监控及其历史快照。
 - `/oplist` - 分页浏览规则卡片，直接查询、暂停/恢复、修改阈值和删除。
 - `/opon <id>` / `/opoff <id>` - 开启 / 关闭机会监控。
@@ -88,6 +88,9 @@ Docker 部署请保留 `.env.example` 中的 `DB_FILE=/app/data/rules.db`，确�
 | `AKSHARE_PROXY_LOW_BALANCE_THRESHOLD` | 正数余额预警阈值；`0` 仅在余额非正或无效时告警。 | `0` |
 | `VALUATION_CACHE_HOURS` | 同一 benchmark 的估值缓存时间。 | `12` |
 | `BOND_CACHE_HOURS` | 所有规则共享的中国十年期国债缓存时间。 | `12` |
+| `ETF_HOLDINGS_CACHE_DAYS` | 非中证基准的 ETF 持仓结构缓存天数。 | `14` |
+| `SCORING_MODEL` | 评分模型：`v1`（经典）或 `v2`（多维增强，含 PB/拥挤度/相对强弱）。 | `v1` |
+| `BROAD_MARKET_SYMBOL` | 计算 60 日相对强弱的宽基指数代码（免费新浪源）。 | `sh000300` |
 | `VALUATION_STALE_MAX_TRADING_DAYS` | 估值日期超过该交易日数后降级为 WATCH。 | `3` |
 | `VALUATION_PERCENTILE_MIN_OBS` | 启用历史估值分位所需的最少样本数。 | `252` |
 | `VALUATION_PERCENTILE_MIN_SPAN_YEARS` | 启用成熟历史估值分位所需的最短实际历史跨度（年）。 | `2.0` |
@@ -106,10 +109,16 @@ Docker 部署请保留 `.env.example` 中的 `DB_FILE=/app/data/rules.db`，确�
 
 盘中等级升级仅在超过当天已通知的最高等级时才能突破普通告警限制；回落后重返已通知等级不会重复发送升级告警。当天最高等级从持久化告警快照读取，重启后仍有效。
 
-Opportunity Score 的 V1 权重固定为：估值 50 分（股息率 30、股息率 - 中国十年期国债利差 20）、长期价格位置 30 分（MA200 20、52 周回撤 10）、战术时机 20 分（RSI6 20）。本版本不调权重；历史回放工具用于提供后续 V2 评估证据。
+Opportunity Score 提供两套可回测评分模型（通过 `SCORING_MODEL=v1|v2` 切换）：
+- **V1（默认经典）**：估值 50 分（股息率 30、股息率 - 国债利差 20）、长期价格位置 30 分（MA200 20、52 周回撤 10）、战术时机 20 分（RSI6 20）。
+- **V2（多维增强）**：估值 45 分（股息率 20、利差/国债比值 15、PB 估值 10）、长期价格位置 25 分（MA200 15、52 周回撤 5、MA60 偏离 5）、战术时机 15 分（RSI14 10、RSI6 5）、拥挤与风格 15 分（20/120 日量比拥挤度 10、相对沪深 300 60 日强弱 5）。当交易拥挤度 `>= 1.60x`（拥挤过热）时，V2 会将 `STRONG`/`RARE` 封顶降级为 `MODERATE`；并展示相对上次快照的评分变化归因。
+
+可使用历史回放脚本对 V1 / V2 及分档智能定投（Smart DCA）进行实证对比，或通过 CSV 脚本导入理杏仁等历史估值解锁 5 年分位：
 
 ```bash
 python scripts/analyze_scoring.py --asset 515180 --benchmark 000922 --db /app/data/rules.db
+python scripts/analyze_scoring.py --asset 515180 --benchmark 000922 --danjuan-code SH000922 --price-source nav --include-market --model compare
+python scripts/import_valuation_csv.py --csv history.csv --benchmark SPCLLHCP --db /app/data/rules.db
 ```
 
 回放从数据库已有的 CSI 估值和 CN10Y 历史起步，默认只获取适合历史研究且价格基准稳定的 `hfq` 日线；`--price-adjust qfq` 可用于和运行时对照诊断，但 qfq 会在后续公司行动后重述历史价格。回放只输出分数分布、相关性和 forward-return 描述，不会修改运行时权重。
@@ -169,7 +178,7 @@ docker compose up -d --build
 ## 数据源与风险说明
 
 - ETF / 股票价格：AKShare `1.18.94`；默认 EastMoney → 新浪 fallback。proxy 开启后，股票或不复权历史优先使用新浪；前复权 ETF 必须通过 EastMoney 获取，确保技术指标口径正确。历史请求按日缓存。
-- CSI Index Valuation：通过 AKShare 获取中证指数估值，保存 PE1 / PE2、股息率1 / 股息率2 的全部有效日期。
+- CSI / 非中证基准估值：默认通过 AKShare 获取中证指数估值（PE1/PE2、股息率1/股息率2）；预设中证红利基准（`000922` / `930955` / `H30269` / `000015`）会自动通过代表 ETF 持仓免费补充当日 `PB`，使 V2 评分满 100 分同口径对齐；对未在中证收录的标普红利低波50（`SPCLLHCP`，对应 `008163` / `515450`）等基准，免费通过目标 ETF 全持仓结合腾讯行情加权计算股息率、PE 与 PB，并支持通过 `scripts/import_valuation_csv.py` 导入历史估值。
 - China 10Y：优先 ChinaBond（`bond_china_yield`），失败时使用 Sina fallback。
 
 中证估值接口只保证近期数据。Bot 不假设首次运行拥有 5 年历史，而是将上游返回的数据持久化并在后续运行中累积本地历史。

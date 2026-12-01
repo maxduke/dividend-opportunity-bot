@@ -79,6 +79,7 @@ def db_init():
                 user_id INTEGER NOT NULL,
                 asset_code TEXT NOT NULL,
                 asset_name TEXT,
+                pricing_asset_code TEXT,
                 benchmark_code TEXT NOT NULL,
                 benchmark_name TEXT,
                 min_score REAL NOT NULL DEFAULT 60,
@@ -103,11 +104,22 @@ def db_init():
                 benchmark_name TEXT,
                 pe1 REAL,
                 pe2 REAL,
+                pb REAL,
                 dividend_yield1 REAL,
                 dividend_yield2 REAL,
                 source TEXT NOT NULL DEFAULT 'csindex',
                 fetched_at TEXT NOT NULL,
                 PRIMARY KEY (benchmark_code, valuation_date)
+            )''')
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS etf_holdings_cache (
+                etf_code TEXT NOT NULL,
+                report_quarter TEXT NOT NULL,
+                stock_code TEXT NOT NULL,
+                stock_name TEXT,
+                weight REAL NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (etf_code, stock_code)
             )''')
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS macro_yield_snapshots (
@@ -130,6 +142,7 @@ def db_init():
                 drawdown_52w REAL,
                 pe1 REAL,
                 pe2 REAL,
+                pb REAL,
                 dividend_yield1 REAL,
                 dividend_yield2 REAL,
                 dividend_yield_used REAL,
@@ -145,13 +158,26 @@ def db_init():
                 total_score REAL,
                 level TEXT,
                 scoring_mode TEXT,
+                scoring_model TEXT,
                 data_quality TEXT,
                 data_notes TEXT,
                 valuation_date TEXT,
+                valuation_source TEXT,
                 cn10y_date TEXT,
                 cn10y_source TEXT,
                 technical_price_date TEXT,
                 technical_price_basis TEXT,
+                pricing_asset_code TEXT,
+                dividend_bond_ratio REAL,
+                pe_percentile REAL,
+                pb_percentile REAL,
+                rsi14 REAL,
+                ma60_deviation REAL,
+                crowding_ratio REAL,
+                crowding_level TEXT,
+                relative_strength_60d REAL,
+                score_delta REAL,
+                score_delta_reason TEXT,
                 alert_sent INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(rule_id) REFERENCES opportunity_rules(id)
             )''')
@@ -161,6 +187,7 @@ def db_init():
             ''')
             _ensure_opportunity_snapshot_schema(cursor)
             _ensure_opportunity_rule_schema(cursor)
+            _ensure_benchmark_valuation_schema(cursor)
             if ADMIN_USER_ID:
                 cursor.execute('INSERT OR IGNORE INTO whitelist (user_id) VALUES (?)', (ADMIN_USER_ID,))
             conn.commit()
@@ -175,11 +202,25 @@ def _ensure_opportunity_snapshot_schema(cursor: sqlite3.Cursor):
     existing = {row[1] for row in cursor.fetchall()}
     for column, definition in (
         ("spot_price", "REAL"),
+        ("pb", "REAL"),
+        ("scoring_model", "TEXT"),
         ("valuation_date", "TEXT"),
+        ("valuation_source", "TEXT"),
         ("cn10y_date", "TEXT"),
         ("cn10y_source", "TEXT"),
         ("technical_price_date", "TEXT"),
         ("technical_price_basis", "TEXT"),
+        ("pricing_asset_code", "TEXT"),
+        ("dividend_bond_ratio", "REAL"),
+        ("pe_percentile", "REAL"),
+        ("pb_percentile", "REAL"),
+        ("rsi14", "REAL"),
+        ("ma60_deviation", "REAL"),
+        ("crowding_ratio", "REAL"),
+        ("crowding_level", "TEXT"),
+        ("relative_strength_60d", "REAL"),
+        ("score_delta", "REAL"),
+        ("score_delta_reason", "TEXT"),
         ("alert_sent", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column not in existing:
@@ -190,6 +231,8 @@ def _ensure_opportunity_rule_schema(cursor: sqlite3.Cursor):
     """Keep display observations separate from the automatic monitor baseline."""
     cursor.execute("PRAGMA table_info(opportunity_rules)")
     existing = {row[1] for row in cursor.fetchall()}
+    if "pricing_asset_code" not in existing:
+        cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN pricing_asset_code TEXT")
     if "revision" not in existing:
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
     for column, definition in (("last_score", "REAL"), ("last_level", "TEXT")):
@@ -203,6 +246,14 @@ def _ensure_opportunity_rule_schema(cursor: sqlite3.Cursor):
     if "last_monitor_level" not in existing:
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_level TEXT")
         cursor.execute("UPDATE opportunity_rules SET last_monitor_level = last_level")
+
+
+def _ensure_benchmark_valuation_schema(cursor: sqlite3.Cursor):
+    """Ensure additive benchmark valuation columns exist on migrated databases."""
+    cursor.execute("PRAGMA table_info(benchmark_valuation_snapshots)")
+    existing = {row[1] for row in cursor.fetchall()}
+    if "pb" not in existing:
+        cursor.execute("ALTER TABLE benchmark_valuation_snapshots ADD COLUMN pb REAL")
 
 
 def _rollback(conn):
@@ -268,6 +319,27 @@ def delete_opportunity_rule(user_id: int, rule_id: int) -> None:
                 )
         except sqlite3.Error:
             logger.exception("删除机会规则失败 rule_id=%s", rule_id)
+            raise
+
+
+def replace_etf_holdings(etf_code: str, rows: list[tuple]) -> None:
+    """Atomically replace cached holdings for one ETF inside a single transaction."""
+    with _lock:
+        conn = _get_connection()
+        try:
+            with conn:
+                conn.execute("DELETE FROM etf_holdings_cache WHERE etf_code = ?", (str(etf_code),))
+                if rows:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO etf_holdings_cache (
+                            etf_code, report_quarter, stock_code, stock_name, weight, fetched_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+        except sqlite3.Error:
+            logger.exception("原子更新 ETF 持仓缓存失败 etf_code=%s", etf_code)
             raise
 
 

@@ -17,6 +17,8 @@ import pytest
         ("FETCH_RETRY_DELAY_SECONDS", "-1"),
         ("DAILY_BRIEFING_TIMES", "25:00"),
         ("DAILY_BRIEFING_TIMES", "a:b"),
+        ("SCORING_MODEL", "v3"),
+        ("BROAD_MARKET_SYMBOL", ""),
     ],
 )
 def test_invalid_config_is_reported_without_traceback(name, value):
@@ -49,6 +51,27 @@ def test_valid_briefing_times_are_accepted(briefing_times):
             "TELEGRAM_TOKEN": "test-token",
             "ADMIN_USER_ID": "12345",
             "DAILY_BRIEFING_TIMES": briefing_times,
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from src.config import validate_config; validate_config()"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("model", ["v1", "v2", "V2"])
+def test_valid_scoring_models_are_accepted(model):
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "TELEGRAM_TOKEN": "test-token",
+            "ADMIN_USER_ID": "12345",
+            "SCORING_MODEL": model,
         }
     )
     result = subprocess.run(
