@@ -195,6 +195,9 @@ def test_v2_replay_no_lookahead_and_smart_dca(capsys):
     a_row = after.loc[after["date"] == target].iloc[0]
     for col in ("crowding_ratio", "relative_strength_60d", "pb_score", "total_score", "level"):
         assert b_row[col] == a_row[col]
+    assert b_row["long_term_score"] == b_row["ma200_score"]
+    assert b_row["tactical_score"] == b_row["rsi14_score"]
+    assert b_row["crowding_score"] == b_row["crowding_subscore"]
 
     dca = simulate_smart_dca(before, freq_days=21)
     assert dca is not None

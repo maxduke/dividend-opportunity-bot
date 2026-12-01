@@ -91,7 +91,7 @@ def summary(snapshot):
     is_v2 = str(getattr(snapshot, 'scoring_model', 'v1') or 'v1').lower() == 'v2'
     score_breakdown_line = (
         f'估值 {snapshot.valuation_score:.0f}/45 · 长期 {snapshot.long_term_score:.0f}/25 · '
-        f'战术 {snapshot.tactical_score:.0f}/15 · 拥挤 {snapshot.crowding_score:.0f}/15\n'
+        f'战术 {snapshot.tactical_score:.0f}/20 · 拥挤 {snapshot.crowding_score:.0f}/10\n'
         if is_v2
         else f'估值 {snapshot.valuation_score:.0f}/50 · 长期 {snapshot.long_term_score:.0f}/30 · 战术 {snapshot.tactical_score:.0f}/20\n'
     )
@@ -120,7 +120,11 @@ def summary(snapshot):
         f'计算时间：{html.escape(snapshot.snapshot_at)}'
     )
     if snapshot.technical_price_basis == 'unavailable':
-        text += '\n⚠️ 部分评分：不包含 MA200、52 周回撤和 RSI。'
+        text += (
+            '\n⚠️ 部分评分：不包含 MA200、RSI14 和拥挤度。'
+            if is_v2
+            else '\n⚠️ 部分评分：不包含 MA200、52 周回撤和 RSI。'
+        )
     elif snapshot.technical_price_basis == 'qfq_history_close':
         text += '\n⚠️ 使用历史收盘价，未使用实时行情。'
     if snapshot.data_quality != 'OK' and snapshot.data_notes:

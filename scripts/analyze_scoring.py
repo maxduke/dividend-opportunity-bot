@@ -58,15 +58,11 @@ from src.metrics import (
     score_dividend_yield,
     score_dividend_yield_v2,
     score_drawdown,
-    score_drawdown_v2,
     score_ma200,
     score_ma200_v2,
-    score_ma60_v2,
     score_pb_v2,
-    score_relative_strength_v2,
     score_rsi,
     score_rsi14_v2,
-    score_rsi6_v2,
     score_spread_or_ratio_v2,
     total_score,
 )
@@ -105,24 +101,16 @@ V2_COMPONENT_COLUMNS = (
     "spread_score",
     "pb_score",
     "ma200_score",
-    "drawdown_score",
-    "ma60_score",
     "rsi14_score",
-    "rsi_score",
     "crowding_subscore",
-    "rs60_score",
 )
 V2_COMPONENT_MAXIMUMS = {
     "dividend_yield_score": 20,
     "spread_score": 15,
     "pb_score": 10,
-    "ma200_score": 15,
-    "drawdown_score": 5,
-    "ma60_score": 5,
-    "rsi14_score": 10,
-    "rsi_score": 5,
+    "ma200_score": 25,
+    "rsi14_score": 20,
     "crowding_subscore": 10,
-    "rs60_score": 5,
 }
 
 
@@ -546,16 +534,16 @@ def replay_scores(
             spread_score = score_spread_or_ratio_v2(spread, ratio, spread_percentile)
             pb_score = score_pb_v2(pb, pb_percentile)
             ma200_score = score_ma200_v2(ma_deviation)
-            drawdown_score = score_drawdown_v2(drawdown)
-            ma60_score = score_ma60_v2(ma60_deviation)
+            drawdown_score = 0.0
+            ma60_score = 0.0
             rsi14_score = score_rsi14_v2(rsi14)
-            rsi_score = score_rsi6_v2(rsi)
+            rsi_score = 0.0
             crowding_subscore = score_crowding_v2(crowding_ratio)
-            rs60_score = score_relative_strength_v2(relative_strength_60d)
+            rs60_score = 0.0
             valuation_score = total_score(dividend_yield_score, spread_score, pb_score)
-            long_term_score = total_score(ma200_score, drawdown_score, ma60_score)
-            tactical_score = total_score(rsi14_score, rsi_score)
-            crowding_score = total_score(crowding_subscore, rs60_score)
+            long_term_score = ma200_score
+            tactical_score = rsi14_score
+            crowding_score = crowding_subscore
             score = total_score(valuation_score, long_term_score, tactical_score, crowding_score)
             level = classify_opportunity_level_v2(
                 score,
