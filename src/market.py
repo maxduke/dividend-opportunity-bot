@@ -19,7 +19,8 @@ logger = logging.getLogger(__name__)
 
 _LOCAL_HOLIDAYS = CHINA_CALENDAR.adhoc_holidays
 LOCAL_CALENDAR_COVERAGE_START = _LOCAL_HOLIDAYS.min().date()
-LOCAL_CALENDAR_COVERAGE_END = _LOCAL_HOLIDAYS.max().date()
+# XSHG precomputes holidays by calendar year, including sessions after the last holiday.
+LOCAL_CALENDAR_COVERAGE_END = date(_LOCAL_HOLIDAYS.max().year, 12, 31)
 CALENDAR_FAILURE_RETRY = timedelta(minutes=1)
 # A load that succeeds but predates the provider's next-year publication.
 CALENDAR_UNCOVERED_RETRY = timedelta(minutes=30)

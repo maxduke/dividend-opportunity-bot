@@ -17,7 +17,7 @@ import sqlite3
 import sys
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -39,6 +39,14 @@ from src.config import (
     TECHNICAL_HISTORY_DAYS,
     VALUATION_PERCENTILE_LOOKBACK_YEARS,
     VALUATION_PERCENTILE_MIN_OBS,
+)
+from src.market import (
+    CHINA_CALENDAR,
+    LOCAL_CALENDAR_COVERAGE_END,
+    LOCAL_CALENDAR_COVERAGE_START,
+    _trade_day_cache,
+    calendar_covers,
+    ensure_trade_days_loaded,
 )
 from src.metrics import (
     calculate_52w_drawdown,
@@ -270,6 +278,80 @@ def _classify_level(
     )
 
 
+def _has_weekday(start_d: date, end_d: date) -> bool:
+    if start_d > end_d:
+        return False
+    if (end_d - start_d).days >= 2:
+        return True
+    cursor = start_d
+    while cursor <= end_d:
+        if cursor.weekday() < 5:
+            return True
+        cursor += timedelta(days=1)
+    return False
+
+
+def _build_offline_xshg_session_counter(min_date: date, max_date: date):
+    """Build an offline O(log N) XSHG trading-session counter over ``[min_date, max_date]``.
+
+    Returns ``None`` when any weekday in ``(obs_date, current_date]`` falls outside
+    both the local XSHG calendar and any already-loaded provider trade-day cache
+    (never triggers network calls during replay).
+    """
+    local_start = max(min_date, LOCAL_CALENDAR_COVERAGE_START)
+    local_end = min(max_date, LOCAL_CALENDAR_COVERAGE_END)
+    local_xshg_days = (
+        [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date=local_start, end_date=local_end)]
+        if local_start <= local_end
+        else []
+    )
+
+    raw_cached = _trade_day_cache.get("days")
+    cached_first = _trade_day_cache.get("first")
+    cached_last = _trade_day_cache.get("last")
+    cached_xshg_days = (
+        sorted(raw_cached)
+        if isinstance(raw_cached, set) and cached_first is not None and cached_last is not None
+        else None
+    )
+
+    def sessions_elapsed(obs_date: date, current_date: date) -> Optional[int]:
+        if obs_date > current_date:
+            return None
+        if obs_date == current_date:
+            return 0
+        interval_start = obs_date + timedelta(days=1)
+        interval_end = current_date
+        total = 0
+
+        cov_start = max(interval_start, LOCAL_CALENDAR_COVERAGE_START)
+        cov_end = min(interval_end, LOCAL_CALENDAR_COVERAGE_END)
+        if cov_start <= cov_end:
+            total += bisect_right(local_xshg_days, cov_end) - bisect_left(local_xshg_days, cov_start)
+
+        uncovered_ranges: list[tuple[date, date]] = []
+        if interval_start < LOCAL_CALENDAR_COVERAGE_START:
+            before_end = min(interval_end, LOCAL_CALENDAR_COVERAGE_START - timedelta(days=1))
+            if interval_start <= before_end:
+                uncovered_ranges.append((interval_start, before_end))
+        if interval_end > LOCAL_CALENDAR_COVERAGE_END:
+            after_start = max(interval_start, LOCAL_CALENDAR_COVERAGE_END + timedelta(days=1))
+            if after_start <= interval_end:
+                uncovered_ranges.append((after_start, interval_end))
+
+        for sub_start, sub_end in uncovered_ranges:
+            if not _has_weekday(sub_start, sub_end):
+                continue
+            if cached_xshg_days is not None and cached_first <= sub_start and sub_end <= cached_last:
+                total += bisect_right(cached_xshg_days, sub_end) - bisect_left(cached_xshg_days, sub_start)
+            else:
+                return None
+
+        return total
+
+    return sessions_elapsed
+
+
 def _stale_by_price_sessions(valuation_date: date, current_date: date, price_dates: list[date], maximum: int) -> bool:
     """Count sessions from the adjusted ETF rows, avoiding a replay network call."""
     sessions = sum(valuation_date < value_date <= current_date for value_date in price_dates)
@@ -373,7 +455,6 @@ def replay_scores(
                         rs60_by_date[d_val] = float(rs_val)
                         rs_common_dates.append(d_val)
 
-    val_dates = [row["date"] for row in valuation_rows]
     bond_dates = [row["date"] for row in bond_rows]
 
     def fast_match_bond(target: date) -> Optional[dict[str, Any]]:
@@ -403,7 +484,7 @@ def replay_scores(
         if row.get("pe2") is not None:
             pe_dates.append(vd)
             pe_vals.append(row["pe2"])
-        if row.get("pb") is not None:
+        if row.get("pb") is not None and row["pb"] > 0:
             pb_dates.append(vd)
             pb_vals.append(row["pb"])
 
@@ -421,7 +502,15 @@ def replay_scores(
         span = (dates_list[hi - 1] - dates_list[lo]).days / 365.0
         return values_list[lo:hi], span >= minimum_span_years
 
-    val_metrics_cache: dict[int, tuple[Any, ...]] = {}
+    val_metrics_cache: dict[tuple[Optional[int], Optional[int], Optional[int]], tuple[Any, ...]] = {}
+    all_calendar_dates = [price_dates[0], price_dates[-1]]
+    for date_list in (dy_dates, pe_dates, pb_dates):
+        if date_list:
+            all_calendar_dates.append(date_list[0])
+            all_calendar_dates.append(date_list[-1])
+    xshg_sessions_elapsed = _build_offline_xshg_session_counter(
+        min(all_calendar_dates), max(all_calendar_dates)
+    )
     output: list[dict[str, Any]] = []
 
     for index, current_date in enumerate(price_dates):
@@ -429,34 +518,65 @@ def replay_scores(
             break
         if start and current_date < start:
             continue
-        # A replay cannot invent a valuation before the first locally persisted row.
-        val_pos = bisect_right(val_dates, current_date)
-        if not val_pos:
+        # A replay cannot invent a valuation before an indicator's first available row,
+        # and a PE/PB-only row must not shadow an earlier still-valid dividend yield.
+        dy_pos = bisect_right(dy_dates, current_date)
+        pe_pos = bisect_right(pe_dates, current_date)
+        pb_pos = bisect_right(pb_dates, current_date)
+        if not (dy_pos or pe_pos or pb_pos):
             continue
-        val_idx = val_pos - 1
-        valuation = valuation_rows[val_idx]
-        valuation_date = valuation["date"]
+        dy_idx = dy_pos - 1 if dy_pos else None
+        pe_idx = pe_pos - 1 if pe_pos else None
+        pb_idx = pb_pos - 1 if pb_pos else None
+        cache_key = (dy_idx, pe_idx, pb_idx)
 
-        if val_idx not in val_metrics_cache:
-            dividend_yield = valuation.get(field)
-            pe2 = valuation.get("pe2")
-            pb = valuation.get("pb")
-            valuation_available = dividend_yield is not None
-            bond = fast_match_bond(valuation_date)
-            cn10y = bond["cn10y"] if bond else None
-            spread = dividend_yield - cn10y if dividend_yield is not None and cn10y is not None else None
-            ratio = calculate_dividend_bond_ratio(dividend_yield, cn10y)
+        if cache_key not in val_metrics_cache:
+            if dy_idx is not None:
+                valuation_date = dy_dates[dy_idx]
+                dividend_yield = dy_vals[dy_idx]
+                valuation_available = True
+                bond = fast_match_bond(valuation_date)
+                cn10y = bond["cn10y"] if bond else None
+                spread = dividend_yield - cn10y if cn10y is not None else None
+                ratio = calculate_dividend_bond_ratio(dividend_yield, cn10y)
 
-            cutoff = _years_before(valuation_date, lookback_years)
-            dy_slice, dy_mature = slice_window(dy_dates, dy_vals, cutoff, valuation_date)
-            spread_slice, spread_mature = slice_window(spread_dates, spread_vals, cutoff, valuation_date)
-            pe_slice, pe_mature = slice_window(pe_dates, pe_vals, cutoff, valuation_date)
-            pb_slice, pb_mature = slice_window(pb_dates, pb_vals, cutoff, valuation_date)
+                dy_cutoff = _years_before(valuation_date, lookback_years)
+                dy_slice, dy_mature = slice_window(dy_dates, dy_vals, dy_cutoff, valuation_date)
+                spread_slice, spread_mature = slice_window(spread_dates, spread_vals, dy_cutoff, valuation_date)
+                dy_pct = calculate_percentile(dividend_yield, dy_slice) if dy_mature else None
+                spread_pct = calculate_percentile(spread, spread_slice) if spread_mature and spread is not None else None
+            else:
+                candidate_dates = [
+                    d for d in (
+                        pe_dates[pe_idx] if pe_idx is not None else None,
+                        pb_dates[pb_idx] if pb_idx is not None else None,
+                    ) if d is not None
+                ]
+                valuation_date = max(candidate_dates)
+                dividend_yield = None
+                valuation_available = False
+                bond = fast_match_bond(valuation_date)
+                cn10y = bond["cn10y"] if bond else None
+                spread = ratio = dy_pct = spread_pct = None
 
-            dy_pct = calculate_percentile(dividend_yield, dy_slice) if dy_mature and dividend_yield is not None else None
-            spread_pct = calculate_percentile(spread, spread_slice) if spread_mature and spread is not None else None
-            pe_pct = calculate_percentile(pe2, pe_slice) if pe_mature and pe2 is not None else None
-            pb_pct = calculate_percentile(pb, pb_slice) if pb_mature and pb is not None else None
+            if pe_idx is not None:
+                pe2 = pe_vals[pe_idx]
+                pe_date = pe_dates[pe_idx]
+                pe_slice, pe_mature = slice_window(pe_dates, pe_vals, _years_before(pe_date, lookback_years), pe_date)
+                pe_pct = calculate_percentile(pe2, pe_slice) if pe_mature else None
+            else:
+                pe2 = None
+                pe_pct = None
+
+            if pb_idx is not None:
+                pb = pb_vals[pb_idx]
+                pb_date = pb_dates[pb_idx]
+                pb_slice, pb_mature = slice_window(pb_dates, pb_vals, _years_before(pb_date, lookback_years), pb_date)
+                pb_pct = calculate_percentile(pb, pb_slice) if pb_mature else None
+            else:
+                pb = None
+                pb_date = None
+                pb_pct = None
 
             if not valuation_available:
                 scoring_mode = "NONE"
@@ -467,15 +587,15 @@ def replay_scores(
             else:
                 scoring_mode = "MIXED"
 
-            val_metrics_cache[val_idx] = (
-                dividend_yield, pe2, pb, valuation_available, bond, cn10y,
+            val_metrics_cache[cache_key] = (
+                valuation_date, dividend_yield, pe2, pb, pb_date, valuation_available, bond, cn10y,
                 spread, ratio, dy_pct, spread_pct, pe_pct, pb_pct, scoring_mode,
             )
 
         (
-            dividend_yield, pe2, pb, valuation_available, bond, cn10y,
+            valuation_date, dividend_yield, pe2, pb, pb_date, valuation_available, bond, cn10y,
             spread, ratio, dy_percentile, spread_percentile, pe_percentile, pb_percentile, scoring_mode,
-        ) = val_metrics_cache[val_idx]
+        ) = val_metrics_cache[cache_key]
 
         current_price = float(close_arr[index])
         ma200 = ma200_series[index]
@@ -501,12 +621,20 @@ def replay_scores(
             if rs_pos:
                 relative_strength_60d = rs60_by_date.get(rs_common_dates[rs_pos - 1])
 
-        sessions = (index + 1) - bisect_right(price_dates, valuation_date)
-        stale = sessions > stale_max_trading_days
+        sessions = xshg_sessions_elapsed(valuation_date, current_date)
+        stale = sessions is None or sessions > stale_max_trading_days
+        pb_sessions = (
+            xshg_sessions_elapsed(pb_date, current_date)
+            if pb_date is not None
+            else None
+        )
+        pb_stale = pb_date is not None and (pb_sessions is None or pb_sessions > stale_max_trading_days)
+        effective_pb = None if pb_stale else pb
+        effective_pb_percentile = None if pb_stale else pb_percentile
 
         dividend_yield_score = score_dividend_yield(dividend_yield, dy_percentile)
         spread_score = score_dividend_bond_spread(spread, ratio, spread_percentile)
-        pb_score = score_pb(pb, pb_percentile)
+        pb_score = score_pb(effective_pb, effective_pb_percentile)
         ma200_score = score_ma200(ma_deviation)
         rsi14_score = score_rsi14(rsi14)
         crowding_subscore = score_crowding(crowding_ratio)
@@ -533,14 +661,14 @@ def replay_scores(
                 "cn10y_source": bond.get("source") if bond else None,
                 "dividend_yield_used": dividend_yield,
                 "pe2": pe2,
-                "pb": pb,
+                "pb": effective_pb,
                 "cn10y": cn10y,
                 "dividend_bond_spread": spread,
                 "dividend_bond_ratio": ratio,
                 "dividend_yield_percentile": dy_percentile,
                 "spread_percentile": spread_percentile,
                 "pe_percentile": pe_percentile,
-                "pb_percentile": pb_percentile,
+                "pb_percentile": effective_pb_percentile,
                 "dividend_yield_score": dividend_yield_score,
                 "spread_score": spread_score,
                 "pb_score": pb_score,
@@ -556,6 +684,7 @@ def replay_scores(
                 "level": level,
                 "scoring_mode": scoring_mode,
                 "stale_valuation": stale,
+                "calendar_unavailable": sessions is None or (pb_date is not None and pb_sessions is None),
                 "ma200_deviation": ma_deviation,
                 "ma60_deviation": ma60_deviation,
                 "drawdown_52w": drawdown,
@@ -583,13 +712,13 @@ def simulate_smart_dca(
     freq_days: int = 21,
     weights: Optional[dict[str, float]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Simulate periodic Smart DCA (tier-weighted by opportunity level) vs Fixed DCA."""
+    """Simulate periodic Smart DCA filling at the next session after signal generation."""
     if result is None or result.empty or "price" not in result.columns or "level" not in result.columns:
         return None
     if freq_days < 1:
         raise ValueError("freq_days must be >= 1")
-    clean = result.dropna(subset=["price", "level"]).reset_index(drop=True)
-    clean = clean[clean["price"] > 0]
+    clean = result.dropna(subset=["price", "level"]).copy()
+    clean = clean[clean["price"] > 0].reset_index(drop=True)
     if len(clean) < 2:
         return None
 
@@ -605,13 +734,14 @@ def simulate_smart_dca(
     smart_peak = 0.0
     smart_max_dd = 0.0
 
-    for idx, row in clean.iterrows():
-        price = float(row["price"])
-        if idx % freq_days == 0:
+    for idx in range(len(clean)):
+        price = float(clean.iloc[idx]["price"])
+        if idx > 0 and (idx - 1) % freq_days == 0:
+            signal_level = str(clean.iloc[idx - 1]["level"])
             contributions += 1
             fixed_invested += 1.0
             fixed_shares += 1.0 / price
-            w = float(tier_weights.get(str(row["level"]), 1.0))
+            w = float(tier_weights.get(signal_level, 1.0))
             smart_invested += w
             smart_shares += w / price
 
@@ -774,41 +904,174 @@ def fetch_cn10y_history_range(start_date: date, end_date: date) -> list[dict[str
     return rows
 
 
-def fetch_danjuan_research_history(dj_code: str) -> list[dict[str, Any]]:
-    """Fetch free 5Y weekly PE/PB from Danjuan and approximate DY for research replay."""
-    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
-    detail = requests.get(f"https://danjuanfunds.com/djapi/index_eva/detail/{dj_code}", headers=headers, timeout=10).json()
-    pe_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pe_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
-    pb_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pb_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
+def _danjuan_row_date(row: Mapping[str, Any]) -> Optional[date]:
+    ts = row.get("ts")
+    if ts is not None:
+        try:
+            return pd.to_datetime(float(ts), unit="ms", utc=True).tz_convert(SHANGHAI_TZ).date()
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return _as_date(row.get("date"))
 
+
+def _danjuan_row_dy_pct(row: Mapping[str, Any]) -> Optional[float]:
+    explicit_pct = _number(row.get("dividend_yield"))
+    if explicit_pct is not None and explicit_pct >= 0:
+        return explicit_pct
+    raw_yield = _number(row.get("yeild") if "yeild" in row else row.get("yield"))
+    if raw_yield is None or raw_yield < 0:
+        return None
+    return raw_yield * 100.0 if ("yeild" in row or raw_yield < 1.0) else raw_yield
+
+
+def build_danjuan_research_history(
+    dj_code: str,
+    detail: Mapping[str, Any],
+    pe_hist: Mapping[str, Any],
+    pb_hist: Mapping[str, Any],
+    dy_hist: Optional[Mapping[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """Build point-in-time Danjuan valuation rows without back-projecting current DY."""
     d_data = detail.get("data") or {}
     curr_pe = _number(d_data.get("pe"))
+    curr_pb = _number(d_data.get("pb"))
     curr_dy = _number(d_data.get("yeild"))
-    implied_eps_payout = (curr_pe * (curr_dy * 100.0)) if (curr_pe and curr_dy is not None) else None
+    detail_dy = (curr_dy * 100.0) if (curr_dy is not None and curr_dy >= 0) else None
+    detail_date = _danjuan_row_date(d_data)
+    benchmark_name = d_data.get("name") or dj_code
 
-    pe_rows = pe_hist.get("data", {}).get("index_eva_pe_growths", [])
-    pb_rows = pb_hist.get("data", {}).get("index_eva_pb_growths", [])
-    pb_by_ts = {row["ts"]: _number(row.get("pb")) for row in pb_rows}
+    pe_rows = (pe_hist.get("data") or {}).get("index_eva_pe_growths", [])
+    pb_rows = (pb_hist.get("data") or {}).get("index_eva_pb_growths", [])
+    pb_by_ts = {row["ts"]: _number(row.get("pb")) for row in pb_rows if "ts" in row}
+    pb_by_date = {
+        d: _number(row.get("pb"))
+        for row in pb_rows
+        if (d := _danjuan_row_date(row)) is not None
+    }
+
+    dy_by_date: dict[date, float] = {}
+    if isinstance(dy_hist, Mapping):
+        dy_data = dy_hist.get("data")
+        if isinstance(dy_data, Mapping):
+            for key in ("index_eva_yeild_growths", "index_eva_yield_growths", "items", "growths"):
+                items = dy_data.get(key)
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, Mapping):
+                            continue
+                        item_date = _danjuan_row_date(item)
+                        item_dy = _danjuan_row_dy_pct(item)
+                        if item_date is not None and item_dy is not None:
+                            dy_by_date[item_date] = item_dy
 
     records: list[dict[str, Any]] = []
+    seen_dates: set[date] = set()
     for row in pe_rows:
-        ts = row.get("ts")
-        pe_val = _number(row.get("pe"))
-        if ts is None or pe_val is None or pe_val <= 0:
+        if not isinstance(row, Mapping):
             continue
-        row_date = pd.to_datetime(ts, unit="ms", utc=True).tz_convert(SHANGHAI_TZ).date()
-        dy_est = (implied_eps_payout / pe_val) if implied_eps_payout is not None else None
+        pe_val = _number(row.get("pe"))
+        row_date = _danjuan_row_date(row)
+        if row_date is None or pe_val is None or pe_val <= 0:
+            continue
+        ts = row.get("ts")
+        pb_val = pb_by_ts.get(ts) if ts is not None else pb_by_date.get(row_date)
+        dy_val = _danjuan_row_dy_pct(row)
+        if dy_val is None:
+            dy_val = dy_by_date.get(row_date)
+        if dy_val is None and detail_date is not None and row_date == detail_date:
+            dy_val = detail_dy
+        seen_dates.add(row_date)
         records.append(
             {
                 "valuation_date": row_date,
                 "pe2": pe_val,
-                "pb": pb_by_ts.get(ts),
-                "dividend_yield1": dy_est,
-                "dividend_yield2": dy_est,
-                "benchmark_name": d_data.get("name") or dj_code,
+                "pb": pb_val,
+                "dividend_yield1": dy_val,
+                "dividend_yield2": dy_val,
+                "benchmark_name": benchmark_name,
             }
         )
-    return records
+
+    if detail_date is not None and detail_date not in seen_dates and (
+        (curr_pe is not None and curr_pe > 0) or detail_dy is not None
+    ):
+        records.append(
+            {
+                "valuation_date": detail_date,
+                "pe2": curr_pe if (curr_pe is not None and curr_pe > 0) else None,
+                "pb": curr_pb,
+                "dividend_yield1": detail_dy,
+                "dividend_yield2": detail_dy,
+                "benchmark_name": benchmark_name,
+            }
+        )
+
+    return sorted(records, key=lambda rec: rec["valuation_date"])
+
+
+def merge_point_in_time_valuations(
+    research_rows: Iterable[Mapping[str, Any]],
+    local_rows: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine research PE/PB with local point-in-time DY strictly on matching dates."""
+    merged: dict[date, dict[str, Any]] = {}
+    for row in research_rows:
+        row_date = _as_date(_field(row, "valuation_date", "日期", "date"))
+        if row_date is None:
+            continue
+        merged[row_date] = {
+            "valuation_date": row_date,
+            "pe2": _number(_field(row, "pe2", "市盈率2", "pe", "市盈率")),
+            "pb": _number(_field(row, "pb", "市净率")),
+            "dividend_yield1": _number(_field(row, "dividend_yield1", "股息率1")),
+            "dividend_yield2": _number(_field(row, "dividend_yield2", "股息率2", "dividend_yield", "股息率")),
+            "benchmark_name": _field(row, "benchmark_name", "指数名称", "指数中文简称"),
+        }
+
+    for row in local_rows:
+        row_date = _as_date(_field(row, "valuation_date", "日期", "date"))
+        if row_date is None:
+            continue
+        dy1 = _number(_field(row, "dividend_yield1", "股息率1"))
+        dy2 = _number(_field(row, "dividend_yield2", "股息率2", "dividend_yield", "股息率"))
+        pe2 = _number(_field(row, "pe2", "市盈率2", "pe", "市盈率"))
+        pb = _number(_field(row, "pb", "市净率"))
+        name = _field(row, "benchmark_name", "指数名称", "指数中文简称")
+        existing = merged.get(row_date)
+        if existing is None:
+            if dy1 is not None or dy2 is not None:
+                merged[row_date] = {
+                    "valuation_date": row_date,
+                    "pe2": pe2,
+                    "pb": pb,
+                    "dividend_yield1": dy1 if dy1 is not None else dy2,
+                    "dividend_yield2": dy2 if dy2 is not None else dy1,
+                    "benchmark_name": name,
+                }
+        else:
+            if dy2 is not None:
+                existing["dividend_yield2"] = dy2
+            if dy1 is not None:
+                existing["dividend_yield1"] = dy1
+            elif dy2 is not None and existing["dividend_yield1"] is None:
+                existing["dividend_yield1"] = dy2
+            if existing["pe2"] is None and pe2 is not None:
+                existing["pe2"] = pe2
+            if existing["pb"] is None and pb is not None:
+                existing["pb"] = pb
+            if existing["benchmark_name"] is None and name is not None:
+                existing["benchmark_name"] = name
+
+    return [merged[d] for d in sorted(merged)]
+
+
+def fetch_danjuan_research_history(dj_code: str) -> list[dict[str, Any]]:
+    """Fetch free 5Y weekly PE/PB from Danjuan using only point-in-time observations."""
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+    detail = requests.get(f"https://danjuanfunds.com/djapi/index_eva/detail/{dj_code}", headers=headers, timeout=10).json()
+    pe_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pe_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
+    pb_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pb_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
+    return build_danjuan_research_history(dj_code, detail, pe_hist, pb_hist)
 
 
 def _parse_cli_date(value: str) -> date:
@@ -846,6 +1109,12 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
     first, last = result["date"].min(), result["date"].max()
     print(f"Available period: {first} → {last}")
     print(f"Observations: {len(result)}")
+    calendar_unavailable = result.get("calendar_unavailable")
+    if calendar_unavailable is not None and calendar_unavailable.any():
+        print(
+            f"XSHG calendar coverage is unavailable for {calendar_unavailable.sum()} observations. "
+            "Valuation or PB freshness could not be verified for those rows."
+        )
     print("\nScore distribution:")
     counts = result["level"].value_counts()
     for _, level, _ in OPPORTUNITY_LEVELS:
@@ -963,7 +1232,7 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
 
     dca = simulate_smart_dca(result)
     if dca is not None:
-        print("\nSmart DCA vs Fixed DCA (every 21 trading days):")
+        print("\nSmart DCA vs Fixed DCA (every 21 trading days, next-session fill):")
         print(
             f"Contributions={dca['contributions']} | "
             f"Fixed Return={dca['fixed_return_pct']:.2f}% (AvgCost={dca['fixed_avg_cost']:.4f}, MaxDD={dca['fixed_max_dd_pct']:.2f}%) | "
@@ -1012,7 +1281,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         if args.danjuan_code:
             valuation_rows = fetch_danjuan_research_history(args.danjuan_code)
-            print(f"Research mode: loaded {len(valuation_rows)} Danjuan rows for {args.danjuan_code} (DY estimated via PE*payout)")
+            db_path = Path(args.db).expanduser()
+            if db_path.is_file():
+                local_vals, _ = load_local_history(args.db, args.benchmark)
+                if local_vals:
+                    valuation_rows = merge_point_in_time_valuations(valuation_rows, local_vals)
+            dy_count = sum(
+                1 for row in valuation_rows
+                if _number(row.get("dividend_yield2")) is not None
+            )
+            print(
+                f"Research mode: loaded {len(valuation_rows)} Danjuan rows for {args.danjuan_code} "
+                f"(point-in-time historical valuation, {dy_count} DY rows)"
+            )
+            if dy_count <= 1:
+                print(
+                    "NOTE: Danjuan public API only provides historical PE/PB; "
+                    "import point-in-time historical DY via scripts/import_valuation_csv.py."
+                )
             if valuation_rows:
                 first_d = min(r["valuation_date"] for r in valuation_rows)
                 last_d = max(r["valuation_date"] for r in valuation_rows)
@@ -1050,6 +1336,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 earliest,
                 args.price_adjust,
             )
+
+        if not prices.empty:
+            last_price_date = prices["date"].iloc[-1]
+            for boundary in (last_price_date, earliest + timedelta(days=1)):
+                if earliest < boundary <= last_price_date and not calendar_covers(boundary):
+                    asyncio.run(ensure_trade_days_loaded(datetime.combine(boundary, time.min, SHANGHAI_TZ)))
+                    break
 
         market_prices = fetch_market_history() if args.include_market else None
         replay_kwargs = {

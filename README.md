@@ -95,7 +95,7 @@ Docker 部署请保留 `.env.example` 中的 `DB_FILE=/app/data/rules.db`，确�
 | `VALUATION_PERCENTILE_LOOKBACK_YEARS` | 估值分位回看年数。 | `5` |
 | `CSI_DIVIDEND_YIELD_FIELD` | 评分使用 `股息率1` 或 `股息率2`。 | `股息率2` |
 | `OPPORTUNITY_ALERT_THRESHOLD` | `/addop` 未指定阈值时使用的告警阈值。 | `60` |
-| `MIN_VALUATION_SCORE_FOR_OPPORTUNITY` | 达到 MODERATE 及以上所需的估值最低分。 | `18` |
+| `MIN_VALUATION_SCORE_FOR_OPPORTUNITY` | 达到 MODERATE 及以上所需的估值最低分（有效范围 `0`–`45`；旧版 V1 上限为 `50`）。 | `18` |
 | `OPPORTUNITY_ALERT_COOLDOWN_MINUTES` | 普通机会告警冷却时间。 | `240` |
 | `OPPORTUNITY_MAX_ALERTS_PER_DAY` | 每条机会规则每日普通告警上限；等级升级可覆盖。 | `1` |
 
@@ -171,6 +171,15 @@ docker compose up -d --build
 ```
 
 应用在打开 SQLite 前会检查 `/app/data` 是否存在且可写；权限不匹配会立即报错，并提示将 bind-mounted 目录所有权改为 `10001:10001`，不会静默切换到其他数据库路径，也不会在容器内替宿主机执行 `chmod`/`chown`。
+
+### 升级与配置迁移（6 因子模型）
+
+从旧版 V1（估值满分 50）升级到 6 因子正交模型（估值满分 45，默认门槛由 `20` 调整为 `18` 以保持 40% 比例）时，请按 `.env` 中 `MIN_VALUATION_SCORE_FOR_OPPORTUNITY` 的旧配置值处理：
+
+- **未显式设置**：自动使用新默认值 `18`，无需修改。
+- **已设为 `0`–`45`（含旧默认值 `20`）**：可直接通过启动校验并正常运行；如需保持与旧版一致的估值门槛比例，可按 `× 45 / 50` 折算（例如 `20` → `18`、`30` → `27`）。
+- **已设为 `46`–`50`**：由于 6 因子模型估值总分上限已由 `50` 收紧为 `45`，继续保留 `46`–`50` 会在启动校验时报错退出（`validate_config()` 返回码 1）。请在升级重启前将该值下调至 `<= 45`（按 `× 45 / 50` 折算，如 `46` → `41.4`、`50` → `45`，或直接删除该行使用默认值 `18`）。
+- **其他兼容说明**：旧 `.env` 中遗留的 `SCORING_MODEL=v1` 或 `v2` 会被安全忽略并在启动日志中提示；升级旧 SQLite 数据库后，首次有效的盘中监控评分会静默建立 6 因子模型告警基线，不触发跨模型误告警。
 
 ## Database backup
 

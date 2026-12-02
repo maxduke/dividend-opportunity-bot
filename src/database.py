@@ -90,6 +90,7 @@ def db_init():
                 last_observed_at TEXT,
                 last_monitor_score REAL,
                 last_monitor_level TEXT,
+                last_monitor_model TEXT,
                 last_alert_score REAL,
                 last_alert_level TEXT,
                 last_alert_at TEXT,
@@ -246,6 +247,8 @@ def _ensure_opportunity_rule_schema(cursor: sqlite3.Cursor):
     if "last_monitor_level" not in existing:
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_level TEXT")
         cursor.execute("UPDATE opportunity_rules SET last_monitor_level = last_level")
+    if "last_monitor_model" not in existing:
+        cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_model TEXT")
 
 
 def _ensure_benchmark_valuation_schema(cursor: sqlite3.Cursor):

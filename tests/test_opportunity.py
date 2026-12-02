@@ -36,6 +36,7 @@ def _rule(**changes):
         "last_level": None,
         "last_monitor_score": None,
         "last_monitor_level": None,
+        "last_monitor_model": "v2",
         "last_alert_at": None,
     }
     values.update(changes)
@@ -43,6 +44,8 @@ def _rule(**changes):
         values["last_monitor_score"] = values["last_score"]
     if "last_monitor_level" not in changes:
         values["last_monitor_level"] = values["last_level"]
+    if "last_monitor_model" not in changes and values["last_monitor_score"] is None:
+        values["last_monitor_model"] = None
     return values
 
 
@@ -264,6 +267,54 @@ def test_alert_gate_suppresses_only_missing_runtime_technical_basis():
     qfq_with_thin_valuation_history.technical_price_basis = "qfq_history_close"
     qfq_with_thin_valuation_history.data_quality = "INSUFFICIENT_VALUATION_HISTORY"
     assert should_send_opportunity_alert(rule, qfq_with_thin_valuation_history)[0] is True
+
+
+def test_model_switch_silently_resets_baseline_and_preserves_subsequent_alerts():
+    # Old V1 / migrated DB rule (last_monitor_model is None or 'v1') must not fire on first v2 run.
+    for old_model in (None, "v1", "v3"):
+        rule = _rule(
+            min_score=60,
+            last_monitor_score=55,
+            last_monitor_level="WATCH",
+            last_monitor_model=old_model,
+        )
+        first_v2 = _snapshot(78, "STRONG")
+        first_v2.scoring_model = "v2"
+        assert should_send_opportunity_alert(rule, first_v2) == (False, "model-baseline-reset")
+
+    # Missing valuation cannot alert or establish a new baseline.
+    no_val = _snapshot(78, "STRONG")
+    no_val.data_quality = "VALUATION_UNAVAILABLE"
+    assert should_send_opportunity_alert(
+        _rule(min_score=60, last_monitor_score=55, last_monitor_level="WATCH", last_monitor_model="v2"),
+        no_val,
+    ) == (False, "valuation-unavailable")
+
+    from src.opportunity import snapshot_is_valid_monitor_baseline
+    assert snapshot_is_valid_monitor_baseline(no_val) is False
+    bad_tech = _snapshot(78, "STRONG")
+    bad_tech.technical_price_basis = "unavailable"
+    assert snapshot_is_valid_monitor_baseline(bad_tech) is False
+    for invalid_quality, expected_reason in (
+        ("VALUATION_UNAVAILABLE", "valuation-unavailable"),
+        ("STALE_VALUATION", "stale-valuation"),
+        ("BOND_YIELD_UNAVAILABLE", "bond-yield-unavailable"),
+        ("INSUFFICIENT_TECHNICAL_HISTORY", "insufficient-technical-history"),
+    ):
+        invalid_snap = _snapshot(78, "STRONG")
+        invalid_snap.data_quality = invalid_quality
+        assert snapshot_is_valid_monitor_baseline(invalid_snap) is False
+        assert should_send_opportunity_alert(
+            _rule(min_score=60, last_monitor_score=55, last_monitor_level="WATCH", last_monitor_model="v2"),
+            invalid_snap,
+        ) == (False, expected_reason)
+    assert snapshot_is_valid_monitor_baseline(_snapshot(78, "STRONG")) is True
+
+    # Once v2 baseline is recorded, subsequent crossing and level upgrade still fire.
+    v2_rule = _rule(min_score=65, last_monitor_score=62, last_monitor_level="MODERATE", last_monitor_model="v2")
+    assert should_send_opportunity_alert(v2_rule, _snapshot(66, "MODERATE")) == (True, "threshold-crossing")
+    v2_rule_mod = _rule(min_score=65, last_monitor_score=66, last_monitor_level="MODERATE", last_monitor_model="v2")
+    assert should_send_opportunity_alert(v2_rule_mod, _snapshot(78, "STRONG")) == (True, "level-upgrade")
 
 
 def test_recovered_qfq_history_restores_all_technical_factors(monkeypatch):
@@ -609,9 +660,10 @@ def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_
     from src.opportunity import compute_score_attribution, format_metric_lines
 
     dates = pd.bdate_range("2025-07-01", periods=300)
-    # Price drops on last days so MA200/RSI14 are favorable, while turnover spikes (overheated crowding).
+    # Price drops on last days so MA200/RSI14 are favorable, while completed turnover spikes
+    # (overheated crowding); today's unclosed 14:50 bar (20.0) must not dilute crowding_ratio.
     closes = [1.50] * 280 + [1.25] * 20
-    amounts = [100.0] * 280 + [200.0] * 20
+    amounts = [100.0] * 279 + [200.0] * 20 + [20.0]
     history = pd.DataFrame({"收盘": closes, "成交额": amounts}, index=dates)
     history.attrs["price_basis"] = "qfq"
     history.attrs["price_basis_asof"] = dates[-1].date().isoformat()
@@ -696,6 +748,89 @@ def test_v2_evaluation_crowding_gate_and_attribution(monkeypatch, mock_calendar_
     assert compute_score_attribution(v1_prev, snap) == (None, None)
 
 
+def test_intraday_crowding_excludes_unclosed_today_bar_and_includes_after_close(monkeypatch, mock_calendar_preload):
+    dates = pd.bdate_range("2025-07-01", periods=300)
+    today_date = dates[-1].date()
+    closes = [1.50] * 280 + [1.25] * 20
+    # Prior 279 days baseline 100.0, prior 20 completed days 200.0 (2.00x OVERHEATED).
+    hist_without_today = pd.DataFrame(
+        {"收盘": closes[:-1], "成交额": [100.0] * 279 + [200.0] * 20},
+        index=dates[:-1],
+    )
+    hist_without_today.attrs.update(price_basis="qfq", price_basis_asof=today_date.isoformat())
+
+    hist_with_tiny_today = pd.DataFrame(
+        {"收盘": closes, "成交额": [100.0] * 279 + [200.0] * 20 + [5.0]},
+        index=dates,
+    )
+    hist_with_tiny_today.attrs.update(price_basis="qfq", price_basis_asof=today_date.isoformat())
+
+    hist_with_huge_today = pd.DataFrame(
+        {"收盘": closes, "成交额": [100.0] * 279 + [200.0] * 20 + [999.0]},
+        index=dates,
+    )
+    hist_with_huge_today.attrs.update(price_basis="qfq", price_basis_asof=today_date.isoformat())
+
+    rule = _rule(id=0, asset_code="515180", benchmark_code="000922")
+    valuation = {
+        "valuation_date": today_date.isoformat(),
+        "pe1": 9.0,
+        "pe2": 9.0,
+        "pb": 0.80,
+        "dividend_yield1": 5.2,
+        "dividend_yield2": 5.2,
+    }
+    bond = {"yield_date": today_date.isoformat(), "cn10y": 1.6, "source": "chinabond"}
+    context = SimpleNamespace(bot_data={})
+
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=valuation))
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond))
+    monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: [])
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: [bond])
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
+
+    # During trading hours (10:30 and 14:50): today's unclosed bar must be excluded completely.
+    for hour, minute in ((10, 30), (14, 50)):
+        monkeypatch.setattr(
+            "src.opportunity._now",
+            lambda h=hour, m=minute: datetime.combine(today_date, datetime.min.time()).replace(
+                hour=h, minute=m, tzinfo=ZoneInfo("Asia/Shanghai")
+            ),
+        )
+        snap_base = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.25, hist_df=hist_without_today))
+        snap_tiny = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.25, hist_df=hist_with_tiny_today))
+        snap_huge = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.25, hist_df=hist_with_huge_today))
+
+        for snap in (snap_base, snap_tiny, snap_huge):
+            assert snap.crowding_ratio == pytest.approx(2.0)
+            assert snap.crowding_level == "OVERHEATED"
+            assert snap.crowding_score == 0.0
+            assert snap.level == "MODERATE"
+
+    # After close (15:05): freshly fetched history includes today's completed bar.
+    monkeypatch.setattr(
+        "src.opportunity._now",
+        lambda: datetime.combine(today_date, datetime.min.time()).replace(
+            hour=15, minute=5, tzinfo=ZoneInfo("Asia/Shanghai")
+        ),
+    )
+    hist_after_close = hist_with_tiny_today.copy()
+    hist_after_close.attrs["fetched_at"] = datetime.combine(today_date, datetime.min.time()).replace(
+        hour=15, minute=2, tzinfo=ZoneInfo("Asia/Shanghai")
+    ).isoformat()
+    snap_closed = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.25, hist_df=hist_after_close))
+    assert snap_closed.crowding_ratio < 2.0
+
+    # After close (15:05): history cached earlier intraday (fetched_at 10:00) still excludes today's partial bar.
+    hist_cached_intraday = hist_with_tiny_today.copy()
+    hist_cached_intraday.attrs["fetched_at"] = datetime.combine(today_date, datetime.min.time()).replace(
+        hour=10, minute=0, tzinfo=ZoneInfo("Asia/Shanghai")
+    ).isoformat()
+    snap_stale_intraday = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.25, hist_df=hist_cached_intraday))
+    assert snap_stale_intraday.crowding_ratio == pytest.approx(2.0)
+    assert snap_stale_intraday.crowding_level == "OVERHEATED"
+
+
 def test_briefing_overview_sorting_and_high_risk_warning_formatting():
     from src.config import HIGH_RISK_WARNING_LABELS
     from src.opportunity import (
@@ -722,6 +857,7 @@ def test_briefing_overview_sorting_and_high_risk_warning_formatting():
     s1.crowding_level = "OVERHEATED"
     s1.scoring_model = "v2"
     s1.scoring_mode = "PERCENTILE"
+    s1.data_quality = "OK"
     s1.technical_price_basis = "qfq_realtime"
 
     s2 = _snapshot(68, "MODERATE")
@@ -730,6 +866,7 @@ def test_briefing_overview_sorting_and_high_risk_warning_formatting():
     s2.asset_name = "南方标普红利低波50ETF联接A"
     s2.scoring_model = "v2"
     s2.scoring_mode = "PERCENTILE"
+    s2.data_quality = "OK"
     s2.technical_price_basis = "qfq_realtime"
 
     s3 = _snapshot(80, "WATCH")
@@ -760,3 +897,243 @@ def test_briefing_overview_sorting_and_high_risk_warning_formatting():
     assert "参考定投：暂停定投/评估止盈" in detail
     assert HIGH_RISK_WARNING_LABELS["OVERHEATED_HIGH"] in detail
     assert HIGH_RISK_WARNING_LABELS["OVERHEATED_HIGH"] in format_opportunity_alert(s1)
+
+
+def test_stale_valuation_and_missing_bond_suppress_risk_warning_and_dca_advice(monkeypatch, mock_calendar_preload):
+    from src.opportunity import snapshot_dca_action, snapshot_risk_warning, sort_briefing_rules
+
+    dates = pd.bdate_range("2025-07-01", periods=300)
+    today_date = dates[-1].date()
+    # Stretched above MA200 (+20%) with overheated crowding (2.0x) and expensive valuation.
+    closes = [1.00] * 280 + [1.25] * 20
+    amounts = [100.0] * 279 + [200.0] * 20 + [20.0]
+    history = pd.DataFrame({"收盘": closes, "成交额": amounts}, index=dates)
+    history.attrs.update(price_basis="qfq", price_basis_asof=today_date.isoformat())
+
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922")
+    valuation = {
+        "valuation_date": (today_date - timedelta(days=10)).isoformat(),
+        "pe1": 15.0,
+        "pe2": 15.0,
+        "pb": 1.80,
+        "dividend_yield1": 2.5,
+        "dividend_yield2": 2.5,
+    }
+    bond = {"yield_date": today_date.isoformat(), "cn10y": 2.0, "source": "chinabond"}
+    context = SimpleNamespace(bot_data={})
+
+    monkeypatch.setattr(
+        "src.opportunity._now",
+        lambda: datetime.combine(today_date, datetime.min.time()).replace(
+            hour=14, minute=50, tzinfo=ZoneInfo("Asia/Shanghai")
+        ),
+    )
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=valuation))
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond))
+    monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: [])
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: [bond])
+
+    # 1. Stale valuation (> max trading days) must suppress risk warning and return degraded DCA action.
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 5)
+    snap_stale = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.25, hist_df=history))
+    assert snap_stale.data_quality == "STALE_VALUATION"
+    assert snapshot_risk_warning(snap_stale) is None
+    assert snapshot_dca_action(snap_stale) == "数据降级/暂不建议"
+
+    # 2. Fresh valuation but missing CN10Y bond data -> BOND_YIELD_UNAVAILABLE -> also gated.
+    valuation_fresh = dict(valuation, valuation_date=today_date.isoformat())
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=valuation_fresh))
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=None))
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: [])
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
+    snap_no_bond = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.25, hist_df=history))
+    assert snap_no_bond.data_quality == "BOND_YIELD_UNAVAILABLE"
+    assert snapshot_risk_warning(snap_no_bond) is None
+    assert snapshot_dca_action(snap_no_bond) == "数据降级/暂不建议"
+
+    # Degraded quality snapshots sort after healthy rules in briefing overview.
+    healthy = _snapshot(40, "WATCH")
+    healthy.rule_id = 2
+    healthy.scoring_mode = "PERCENTILE"
+    healthy.data_quality = "OK"
+    healthy.technical_price_basis = "qfq_realtime"
+    snap_stale.total_score = 90
+    ordered = sort_briefing_rules([{"id": 1}, {"id": 2}], {1: snap_stale, 2: healthy})
+    assert [r["id"] for r in ordered] == [2, 1]
+
+
+def test_missing_pb_does_not_trigger_overvalued_high_or_pause_dca(monkeypatch, mock_calendar_preload):
+    from src.opportunity import snapshot_dca_action, snapshot_risk_warning
+
+    dates = pd.bdate_range("2025-07-01", periods=300)
+    today_date = dates[-1].date()
+    # Stretched above MA200 (+15%, ma200_score=0), normal crowding (~1.0x, crowding_score=5),
+    # RSI14 around neutral/overbought (rsi14_score=0).
+    closes = [1.00] * 280 + [1.15] * 20
+    amounts = [100.0] * 300
+    history = pd.DataFrame({"收盘": closes, "成交额": amounts}, index=dates)
+    history.attrs.update(price_basis="qfq", price_basis_asof=today_date.isoformat())
+
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922")
+    # DY=3.6% -> dy_score=8, spread=3.6-2.5=1.1 -> spread_score=0, PB=0.80 -> pb_score=10 => valuation_score=18.
+    val_with_pb = {
+        "valuation_date": today_date.isoformat(),
+        "pe1": 12.0,
+        "pe2": 12.0,
+        "pb": 0.80,
+        "dividend_yield1": 3.6,
+        "dividend_yield2": 3.6,
+    }
+    val_without_pb = dict(val_with_pb, pb=None)
+    bond = {"yield_date": today_date.isoformat(), "cn10y": 2.5, "source": "chinabond"}
+    context = SimpleNamespace(bot_data={})
+
+    monkeypatch.setattr(
+        "src.opportunity._now",
+        lambda: datetime.combine(today_date, datetime.min.time()).replace(
+            hour=14, minute=50, tzinfo=ZoneInfo("Asia/Shanghai")
+        ),
+    )
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond))
+    monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: [])
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: [bond])
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
+
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=val_with_pb))
+    snap_with_pb = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.15, hist_df=history))
+    assert snap_with_pb.valuation_score == 18.0
+    assert snapshot_risk_warning(snap_with_pb) is None
+    assert snapshot_dca_action(snap_with_pb) == "0.5x/观望"
+
+    # Removing only PB drops valuation_score to 8 (<= 10), which must NOT flip to pause-DCA.
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=val_without_pb))
+    snap_without_pb = asyncio.run(evaluate_opportunity(rule, context, spot_price=1.15, hist_df=history))
+    assert snap_without_pb.valuation_score == 8.0
+    assert snapshot_risk_warning(snap_without_pb) is None
+    assert snapshot_dca_action(snap_without_pb) == "0.5x/观望"
+    assert any("PB 缺失" in note for note in snap_without_pb.data_notes)
+
+
+def test_missing_pb_still_allows_low_dy_percentile_plus_overheat_warning(monkeypatch, mock_calendar_preload):
+    from src.opportunity import snapshot_dca_action, snapshot_risk_warning
+
+    dates = pd.bdate_range("2025-07-01", periods=300)
+    today_date = dates[-1].date()
+    # Mild MA200 deviation (~+3%, below +10% stretch threshold), overheated crowding (1.80x).
+    closes = [1.00] * 299 + [1.03]
+    amounts = [100.0] * 279 + [180.0] * 20 + [15.0]
+    history = pd.DataFrame({"收盘": closes, "成交额": amounts}, index=dates)
+    history.attrs.update(price_basis="qfq", price_basis_asof=today_date.isoformat())
+
+    # Mature 2.2-year valuation history where current DY=2.0% is at the lowest percentile (< 1%).
+    hist_start = today_date - timedelta(days=800)
+    val_history = [
+        {
+            "valuation_date": (hist_start + timedelta(days=round(i * 800 / 299))).isoformat(),
+            "dividend_yield1": 4.0 + i * 0.01,
+            "dividend_yield2": 4.0 + i * 0.01,
+            "pe2": 10.0,
+            "pb": None,
+        }
+        for i in range(299)
+    ]
+    current_val = {
+        "valuation_date": today_date.isoformat(),
+        "dividend_yield1": 2.0,
+        "dividend_yield2": 2.0,
+        "pe1": 14.0,
+        "pe2": 14.0,
+        "pb": None,
+    }
+    val_history.append(current_val)
+    bond_history = [
+        {"yield_date": row["valuation_date"], "cn10y": 1.8, "source": "chinabond"}
+        for row in val_history
+    ]
+
+    from src.data_fetcher import RealtimeQuote
+
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922")
+    now_ts = datetime.combine(today_date, datetime.min.time()).replace(
+        hour=14, minute=50, tzinfo=ZoneInfo("Asia/Shanghai")
+    )
+    monkeypatch.setattr("src.opportunity._now", lambda: now_ts)
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=current_val))
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond_history[-1]))
+    monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: val_history)
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: bond_history)
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
+
+    snap = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=RealtimeQuote(1.03, now_ts),
+            hist_df=history,
+        )
+    )
+    assert snap.data_quality == "OK"
+    assert snap.pb is None
+    assert snap.dividend_yield_percentile is not None and snap.dividend_yield_percentile < 0.01
+    assert snap.crowding_ratio == pytest.approx(1.80)
+    assert snap.ma200_deviation is not None and snap.ma200_deviation < 0.10
+    assert snapshot_risk_warning(snap) == "OVERHEATED_HIGH"
+    assert snapshot_dca_action(snap) == "暂停定投/评估止盈"
+
+
+def test_history_request_spanning_close_uses_request_start_timestamp(monkeypatch, mock_calendar_preload):
+    from src import data_fetcher
+
+    dates = pd.bdate_range("2025-07-01", periods=300)
+    today_date = dates[-1].date()
+    # 279 baseline days at 100, 19 days at 163 (crowding ~1.63x > 1.60x) + 1 day at 163,
+    # and today's unclosed bar has small turnover (10.0) that would drop ratio below 1.60x if included.
+    closes = [1.50] * 280 + [1.25] * 20
+    amounts = [100.0] * 279 + [163.0] * 20 + [10.0]
+    raw_df = pd.DataFrame({"日期": dates, "收盘": closes, "成交额": amounts})
+
+    start_ts = datetime.combine(today_date, datetime.min.time()).replace(
+        hour=14, minute=59, second=59, tzinfo=ZoneInfo("Asia/Shanghai")
+    )
+    end_ts = datetime.combine(today_date, datetime.min.time()).replace(
+        hour=15, minute=0, second=1, tzinfo=ZoneInfo("Asia/Shanghai")
+    )
+    clock = iter([start_ts, end_ts])
+
+    class FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(clock, end_ts)
+
+    with monkeypatch.context() as m:
+        m.setattr(data_fetcher, "datetime", FakeDateTime)
+        m.setattr(data_fetcher, "_call_akshare", AsyncMock(return_value=raw_df))
+        fetched_df = asyncio.run(data_fetcher.get_history_data("515180", 300))
+
+    assert fetched_df is not None
+    assert fetched_df.attrs["fetched_at"] == start_ts.isoformat()
+
+    # Evaluating at 15:00:01 with that fetched_df must still exclude today's partial bar.
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922")
+    valuation = {
+        "valuation_date": today_date.isoformat(),
+        "pe1": 9.0,
+        "pe2": 9.0,
+        "pb": 0.80,
+        "dividend_yield1": 5.2,
+        "dividend_yield2": 5.2,
+    }
+    bond = {"yield_date": today_date.isoformat(), "cn10y": 1.6, "source": "chinabond"}
+    monkeypatch.setattr("src.opportunity._now", lambda: end_ts)
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=valuation))
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond))
+    monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: [])
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: [bond])
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
+
+    snap = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), spot_price=1.25, hist_df=fetched_df)
+    )
+    assert snap.crowding_ratio == pytest.approx(1.63)
+    assert snap.crowding_level == "OVERHEATED"
+    assert snap.level == "MODERATE"
