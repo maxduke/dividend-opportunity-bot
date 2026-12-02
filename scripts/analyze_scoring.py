@@ -40,6 +40,11 @@ from src.config import (
     VALUATION_PERCENTILE_LOOKBACK_YEARS,
     VALUATION_PERCENTILE_MIN_OBS,
 )
+from src.market import (
+    CHINA_CALENDAR,
+    LOCAL_CALENDAR_COVERAGE_END,
+    LOCAL_CALENDAR_COVERAGE_START,
+)
 from src.metrics import (
     calculate_52w_drawdown,
     calculate_52w_high,
@@ -270,6 +275,28 @@ def _classify_level(
     )
 
 
+def _pre_window_trading_sessions(obs_date: date, first_price_date: date) -> int:
+    """Count XSHG trading sessions strictly between ``obs_date`` and ``first_price_date`` offline."""
+    gap_start = obs_date + timedelta(days=1)
+    gap_end = first_price_date - timedelta(days=1)
+    if gap_start > gap_end:
+        return 0
+    sessions = 0
+    local_start = max(gap_start, LOCAL_CALENDAR_COVERAGE_START)
+    local_end = min(gap_end, LOCAL_CALENDAR_COVERAGE_END)
+    if local_start <= local_end:
+        sessions += len(CHINA_CALENDAR.valid_days(start_date=local_start, end_date=local_end))
+    if gap_start < LOCAL_CALENDAR_COVERAGE_START:
+        before_end = min(gap_end, LOCAL_CALENDAR_COVERAGE_START - timedelta(days=1))
+        if gap_start <= before_end:
+            sessions += len(pd.bdate_range(gap_start, before_end))
+    if gap_end > LOCAL_CALENDAR_COVERAGE_END:
+        after_start = max(gap_start, LOCAL_CALENDAR_COVERAGE_END + timedelta(days=1))
+        if after_start <= gap_end:
+            sessions += len(pd.bdate_range(after_start, gap_end))
+    return sessions
+
+
 def _stale_by_price_sessions(valuation_date: date, current_date: date, price_dates: list[date], maximum: int) -> bool:
     """Count sessions from the adjusted ETF rows, avoiding a replay network call."""
     sessions = sum(valuation_date < value_date <= current_date for value_date in price_dates)
@@ -421,6 +448,7 @@ def replay_scores(
         return values_list[lo:hi], span >= minimum_span_years
 
     val_metrics_cache: dict[tuple[Optional[int], Optional[int], Optional[int]], tuple[Any, ...]] = {}
+    pre_window_sessions_cache: dict[date, int] = {}
     output: list[dict[str, Any]] = []
 
     for index, current_date in enumerate(price_dates):
@@ -535,9 +563,11 @@ def replay_scores(
             pos = bisect_right(price_dates, obs_date)
             elapsed = (index + 1) - pos
             if pos == 0 and obs_date < price_dates[0]:
-                elapsed += len(
-                    pd.bdate_range(obs_date + timedelta(days=1), price_dates[0] - timedelta(days=1))
-                )
+                pre = pre_window_sessions_cache.get(obs_date)
+                if pre is None:
+                    pre = _pre_window_trading_sessions(obs_date, price_dates[0])
+                    pre_window_sessions_cache[obs_date] = pre
+                elapsed += pre
             return elapsed
 
         sessions = _sessions_since(valuation_date)

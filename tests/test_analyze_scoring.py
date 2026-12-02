@@ -465,3 +465,28 @@ def test_replay_expires_stale_pb_independently_of_fresh_dividend_yield():
     assert row_fresh["valuation_score"] == 26.0
     assert row_fresh["total_score"] == row_stale["total_score"] + 10.0
     assert row_fresh["level"] in {"MODERATE", "STRONG"}
+
+
+def test_replay_pre_window_holiday_gap_uses_xshg_calendar():
+    # 2024-09-30 is the last trading day before National Day holiday; 2024-10-08 is the first session after.
+    # Starting prices on 2024-10-08 must match keeping 2024-09-30 in prices: only 1 trading session elapsed.
+    post_holiday_dates = [date(2024, 10, 8), date(2024, 10, 9), date(2024, 10, 10)]
+    prices_after_holiday = pd.DataFrame({"日期": post_holiday_dates, "收盘": [100.0, 100.0, 100.0]})
+    prices_with_pre_holiday = pd.DataFrame(
+        {"日期": [date(2024, 9, 30)] + post_holiday_dates, "收盘": [100.0, 100.0, 100.0, 100.0]}
+    )
+    valuations = [{"valuation_date": date(2024, 9, 30), "dividend_yield2": 5.2, "pe2": 8.0, "pb": 0.75}]
+    bonds = [{"yield_date": date(2024, 9, 30), "cn10y": 2.1, "source": "chinabond"}]
+    kwargs = dict(stale_max_trading_days=3, minimum_observations=999, minimum_span_years=99)
+
+    res_after = replay_scores(prices_after_holiday, valuations, bonds, **kwargs)
+    res_with = replay_scores(prices_with_pre_holiday, valuations, bonds, **kwargs)
+
+    row_after = res_after.loc[res_after["date"] == date(2024, 10, 8)].iloc[0]
+    row_with = res_with.loc[res_with["date"] == date(2024, 10, 8)].iloc[0]
+
+    assert row_after["stale_valuation"] == False  # noqa: E712
+    assert row_after["pb"] == 0.75
+    assert row_after["pb_score"] == 10.0
+    assert row_after["valuation_score"] == row_with["valuation_score"]
+    assert row_after["level"] == row_with["level"]
