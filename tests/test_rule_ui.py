@@ -327,6 +327,59 @@ def test_intraday_monitor_silently_rebaselines_migrated_rule_then_preserves_aler
     assert final_row['last_alert_level'] == 'RARE'
 
 
+def test_stale_valuation_after_upgrade_does_not_set_baseline_or_trigger_spurious_recovery_alert(rules_db, monkeypatch):
+    rules_db.execute("""UPDATE opportunity_rules SET min_score=60, last_score=52,
+        last_level='WATCH', last_monitor_score=52, last_monitor_level='WATCH',
+        last_monitor_model=NULL WHERE id=1""")
+    rules_db.commit()
+
+    # 1. First evaluation after upgrade has STALE_VALUATION (68 -> gated to WATCH).
+    # Must NOT set last_monitor_model='v2' or alert.
+    stale_snap = snapshot(score=68)
+    stale_snap.level = 'WATCH'
+    stale_snap.technical_price_basis = 'qfq_realtime'
+    stale_snap.data_quality = 'STALE_VALUATION'
+    stale_snap.snapshot_at = '2026-08-24T10:00:00+08:00'
+
+    # 2. Valuation recovers with exact same 68 score -> MODERATE.
+    # Must silently establish the v2 baseline WITHOUT firing a level-upgrade alert!
+    fresh_snap = snapshot(score=68)
+    fresh_snap.level = 'MODERATE'
+    fresh_snap.technical_price_basis = 'qfq_realtime'
+    fresh_snap.data_quality = 'OK'
+    fresh_snap.snapshot_at = '2026-08-24T10:05:00+08:00'
+
+    # 3. Later rise to 78 STRONG must fire level-upgrade normally.
+    strong_snap = snapshot(score=78)
+    strong_snap.level = 'STRONG'
+    strong_snap.technical_price_basis = 'qfq_realtime'
+    strong_snap.data_quality = 'OK'
+    strong_snap.snapshot_at = '2026-08-24T10:10:00+08:00'
+
+    evals = iter([stale_snap, fresh_snap, strong_snap])
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(side_effect=lambda *a, **kw: next(evals)))
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(jobs, '_send_opportunity_alert', send)
+    context = SimpleNamespace(bot_data={})
+
+    for snap in (stale_snap, fresh_snap):
+        row = rule_ui.owned_rule(9, 1)
+        asyncio.run(jobs._evaluate_opportunity_rules(
+            context, [row], {'510301': object()}, {}, datetime.fromisoformat(snap.snapshot_at)
+        ))
+        assert send.await_count == 0
+
+    mid_row = rule_ui.owned_rule(9, 1)
+    assert (mid_row['last_monitor_score'], mid_row['last_monitor_level'], mid_row['last_monitor_model']) == (68, 'MODERATE', 'v2')
+
+    row = rule_ui.owned_rule(9, 1)
+    asyncio.run(jobs._evaluate_opportunity_rules(
+        context, [row], {'510301': object()}, {}, datetime.fromisoformat(strong_snap.snapshot_at)
+    ))
+    send.assert_awaited_once()
+    assert send.await_args.args[3] == 'level-upgrade'
+
+
 def test_older_evaluation_cannot_replace_newer_display(rules_db):
     newer = snapshot(score=75)
     newer.level = 'STRONG'

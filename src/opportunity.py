@@ -567,6 +567,8 @@ async def evaluate_opportunity(
     dividend_yield_score = score_dividend_yield(dividend_yield_used, dy_percentile)
     spread_score = score_dividend_bond_spread(spread, dividend_bond_ratio, spread_percentile)
     pb_score = score_pb(pb, pb_percentile)
+    if valuation_available and (pb is None or pb <= 0):
+        notes.append("PB 缺失，PB 估值项计 0 分，已停用基于估值分的高位偏贵判定")
     valuation_score = total_score(dividend_yield_score, spread_score, pb_score)
     long_term_score = score_ma200(ma_deviation)
     tactical_score = score_rsi14(rsi14)
@@ -694,10 +696,28 @@ def _normalized_model(value: Optional[str], default: str = "") -> str:
     return text or default
 
 
-def snapshot_is_valid_monitor_baseline(snapshot) -> bool:
+_INVALID_MONITOR_QUALITIES = {
+    "VALUATION_UNAVAILABLE": "valuation-unavailable",
+    "STALE_VALUATION": "stale-valuation",
+    "BOND_YIELD_UNAVAILABLE": "bond-yield-unavailable",
+    "INSUFFICIENT_TECHNICAL_HISTORY": "insufficient-technical-history",
+}
+
+
+def monitor_snapshot_validity(snapshot) -> tuple[bool, Optional[str]]:
+    """Shared validity gate for monitor alerting and alert-baseline updates."""
     basis = getattr(snapshot, "technical_price_basis", None)
+    if basis == "unavailable":
+        return False, "technical-data-unavailable"
     quality = getattr(snapshot, "data_quality", None)
-    return basis != "unavailable" and quality != "VALUATION_UNAVAILABLE"
+    if quality in _INVALID_MONITOR_QUALITIES:
+        return False, _INVALID_MONITOR_QUALITIES[quality]
+    return True, None
+
+
+def snapshot_is_valid_monitor_baseline(snapshot) -> bool:
+    valid, _ = monitor_snapshot_validity(snapshot)
+    return valid
 
 
 def snapshot_should_persist(rule_id: int, snapshot: OpportunitySnapshot, alert_sent: bool = False) -> bool:
@@ -868,10 +888,9 @@ def should_send_opportunity_alert(
     highest_alert_level_today: Optional[str] = None,
 ) -> tuple[bool, str]:
     now = now or _now()
-    if snapshot.technical_price_basis == "unavailable":
-        return False, "technical-data-unavailable"
-    if snapshot.data_quality == "VALUATION_UNAVAILABLE":
-        return False, "valuation-unavailable"
+    valid, invalid_reason = monitor_snapshot_validity(snapshot)
+    if not valid:
+        return False, invalid_reason
     threshold = float(rule["min_score"])
     previous_score = _float_or_none(rule["last_monitor_score"])
     previous_level = rule["last_monitor_level"]
@@ -912,11 +931,19 @@ def should_send_opportunity_alert(
     return True, "level-upgrade" if upgraded else "threshold-crossing"
 
 
+def _snapshot_valuation_components_complete(snapshot: OpportunitySnapshot) -> bool:
+    dy = _float_or_none(snapshot.dividend_yield_used)
+    cn10y = _float_or_none(snapshot.cn10y)
+    pb = _float_or_none(snapshot.pb)
+    return dy is not None and cn10y is not None and pb is not None and pb > 0
+
+
 def snapshot_risk_warning(snapshot: OpportunitySnapshot) -> Optional[str]:
     return assess_high_risk_warning(
         scoring_mode=snapshot.scoring_mode,
         technical_price_basis=snapshot.technical_price_basis,
         data_quality=snapshot.data_quality,
+        valuation_components_complete=_snapshot_valuation_components_complete(snapshot),
         valuation_score=snapshot.valuation_score,
         dividend_yield_percentile=snapshot.dividend_yield_percentile,
         ma200_deviation=snapshot.ma200_deviation,

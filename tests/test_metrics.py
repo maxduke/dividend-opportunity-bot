@@ -220,6 +220,19 @@ def test_high_risk_warning_and_dca_recommendation():
     )
     assert recommend_dca_action("MODERATE", scoring_mode="ABSOLUTE_FALLBACK", data_quality="INSUFFICIENT_VALUATION_HISTORY") == "1.5x"
 
+    # Incomplete valuation components (e.g. missing PB) must not trigger valuation-based OVERVALUED_HIGH.
+    assert (
+        assess_high_risk_warning(
+            valuation_components_complete=False,
+            valuation_score=8.0,
+            ma200_deviation=0.12,
+            crowding_ratio=1.0,
+            total_score=17.0,
+        )
+        is None
+    )
+    assert recommend_dca_action("NEUTRAL", risk_warning=None) == "0.5x/观望"
+
     # Normal Smart DCA sizing hints
     assert recommend_dca_action("NEUTRAL") == "0.5x/观望"
     assert recommend_dca_action("WATCH") == "1x"

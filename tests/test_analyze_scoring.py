@@ -381,3 +381,48 @@ def test_smart_dca_executes_at_next_session_price_after_signal():
     # Non-positive prices are filtered with clean index reset before signal/fill alignment.
     with_bad = pd.DataFrame({"price": [-1.0, 100.0, 50.0, 100.0], "level": ["RARE", "RARE", "NEUTRAL", "STRONG"]})
     assert simulate_smart_dca(with_bad, freq_days=2) == dca1
+
+
+def test_replay_pe_pb_only_row_does_not_shadow_valid_local_dividend_yield():
+    from scripts.analyze_scoring import merge_point_in_time_valuations
+
+    # 2026-11-30 is Monday; build 260 business days ending 2026-12-07 (6 trading days after 11-30).
+    dates = pd.bdate_range(end="2026-12-07", periods=260)
+    d_nov30 = date(2026, 11, 30)
+    d_dec01 = date(2026, 12, 1)
+    d_dec07 = date(2026, 12, 7)
+
+    # Low price so technicals alone would score high; DY is needed for valuation_score >= 18.
+    prices = pd.DataFrame({"日期": dates, "收盘": [100.0] * 240 + [80.0] * 20})
+    local_rows = [
+        {"valuation_date": d_nov30, "dividend_yield1": 5.2, "dividend_yield2": 5.2, "pe2": 9.5, "pb": 0.90},
+    ]
+    danjuan_rows = [
+        {"valuation_date": d_dec01, "dividend_yield1": None, "dividend_yield2": None, "pe2": 9.0, "pb": 0.88},
+    ]
+    merged = merge_point_in_time_valuations(danjuan_rows, local_rows)
+    bonds = [{"yield_date": d_nov30, "cn10y": 1.8, "source": "chinabond"}]
+
+    result = replay_scores(
+        prices,
+        merged,
+        bonds,
+        stale_max_trading_days=3,
+        minimum_observations=999,
+        minimum_span_years=99,
+    )
+
+    row_dec01 = result.loc[result["date"] == d_dec01].iloc[0]
+    assert row_dec01["dividend_yield_used"] == 5.2
+    assert row_dec01["valuation_date"] == d_nov30
+    assert row_dec01["stale_valuation"] == False  # noqa: E712
+    assert row_dec01["scoring_mode"] == "ABSOLUTE_FALLBACK"
+    assert row_dec01["pe2"] == 9.0
+    assert row_dec01["pb"] == 0.88
+
+    # After > 3 trading days from 11-30 (e.g. 12-07 = 5 sessions later), DY becomes stale and caps level at WATCH.
+    row_dec07 = result.loc[result["date"] == d_dec07].iloc[0]
+    assert row_dec07["dividend_yield_used"] == 5.2
+    assert row_dec07["valuation_date"] == d_nov30
+    assert row_dec07["stale_valuation"] == True  # noqa: E712
+    assert row_dec07["level"] == "WATCH"

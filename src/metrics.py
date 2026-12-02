@@ -392,6 +392,7 @@ def assess_high_risk_warning(
     scoring_mode: str = "PERCENTILE",
     technical_price_basis: str = "qfq_realtime",
     data_quality: Optional[str] = "OK",
+    valuation_components_complete: bool = True,
     valuation_score: Optional[float] = None,
     dividend_yield_percentile: Optional[float] = None,
     ma200_deviation: Optional[float] = None,
@@ -407,7 +408,7 @@ def assess_high_risk_warning(
     crowd = _finite_float(crowding_ratio)
     tot = _finite_float(total_score)
 
-    expensive = (
+    expensive = valuation_components_complete and (
         (val_s is not None and val_s <= HIGH_RISK_VALUATION_SCORE_MAX)
         or (dy_pct is not None and dy_pct < HIGH_RISK_DY_PERCENTILE_MAX)
     )
@@ -416,7 +417,13 @@ def assess_high_risk_warning(
 
     if overheated and (expensive or stretched):
         return "OVERHEATED_HIGH"
-    if expensive and stretched and tot is not None and tot < HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX:
+    if (
+        valuation_components_complete
+        and expensive
+        and stretched
+        and tot is not None
+        and tot < HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX
+    ):
         return "OVERVALUED_HIGH"
     return None
 

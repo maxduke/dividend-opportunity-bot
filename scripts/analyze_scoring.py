@@ -373,7 +373,6 @@ def replay_scores(
                         rs60_by_date[d_val] = float(rs_val)
                         rs_common_dates.append(d_val)
 
-    val_dates = [row["date"] for row in valuation_rows]
     bond_dates = [row["date"] for row in bond_rows]
 
     def fast_match_bond(target: date) -> Optional[dict[str, Any]]:
@@ -421,7 +420,7 @@ def replay_scores(
         span = (dates_list[hi - 1] - dates_list[lo]).days / 365.0
         return values_list[lo:hi], span >= minimum_span_years
 
-    val_metrics_cache: dict[int, tuple[Any, ...]] = {}
+    val_metrics_cache: dict[tuple[Optional[int], Optional[int], Optional[int]], tuple[Any, ...]] = {}
     output: list[dict[str, Any]] = []
 
     for index, current_date in enumerate(price_dates):
@@ -429,34 +428,64 @@ def replay_scores(
             break
         if start and current_date < start:
             continue
-        # A replay cannot invent a valuation before the first locally persisted row.
-        val_pos = bisect_right(val_dates, current_date)
-        if not val_pos:
+        # A replay cannot invent a valuation before an indicator's first available row,
+        # and a PE/PB-only row must not shadow an earlier still-valid dividend yield.
+        dy_pos = bisect_right(dy_dates, current_date)
+        pe_pos = bisect_right(pe_dates, current_date)
+        pb_pos = bisect_right(pb_dates, current_date)
+        if not (dy_pos or pe_pos or pb_pos):
             continue
-        val_idx = val_pos - 1
-        valuation = valuation_rows[val_idx]
-        valuation_date = valuation["date"]
+        dy_idx = dy_pos - 1 if dy_pos else None
+        pe_idx = pe_pos - 1 if pe_pos else None
+        pb_idx = pb_pos - 1 if pb_pos else None
+        cache_key = (dy_idx, pe_idx, pb_idx)
 
-        if val_idx not in val_metrics_cache:
-            dividend_yield = valuation.get(field)
-            pe2 = valuation.get("pe2")
-            pb = valuation.get("pb")
-            valuation_available = dividend_yield is not None
-            bond = fast_match_bond(valuation_date)
-            cn10y = bond["cn10y"] if bond else None
-            spread = dividend_yield - cn10y if dividend_yield is not None and cn10y is not None else None
-            ratio = calculate_dividend_bond_ratio(dividend_yield, cn10y)
+        if cache_key not in val_metrics_cache:
+            if dy_idx is not None:
+                valuation_date = dy_dates[dy_idx]
+                dividend_yield = dy_vals[dy_idx]
+                valuation_available = True
+                bond = fast_match_bond(valuation_date)
+                cn10y = bond["cn10y"] if bond else None
+                spread = dividend_yield - cn10y if cn10y is not None else None
+                ratio = calculate_dividend_bond_ratio(dividend_yield, cn10y)
 
-            cutoff = _years_before(valuation_date, lookback_years)
-            dy_slice, dy_mature = slice_window(dy_dates, dy_vals, cutoff, valuation_date)
-            spread_slice, spread_mature = slice_window(spread_dates, spread_vals, cutoff, valuation_date)
-            pe_slice, pe_mature = slice_window(pe_dates, pe_vals, cutoff, valuation_date)
-            pb_slice, pb_mature = slice_window(pb_dates, pb_vals, cutoff, valuation_date)
+                dy_cutoff = _years_before(valuation_date, lookback_years)
+                dy_slice, dy_mature = slice_window(dy_dates, dy_vals, dy_cutoff, valuation_date)
+                spread_slice, spread_mature = slice_window(spread_dates, spread_vals, dy_cutoff, valuation_date)
+                dy_pct = calculate_percentile(dividend_yield, dy_slice) if dy_mature else None
+                spread_pct = calculate_percentile(spread, spread_slice) if spread_mature and spread is not None else None
+            else:
+                candidate_dates = [
+                    d for d in (
+                        pe_dates[pe_idx] if pe_idx is not None else None,
+                        pb_dates[pb_idx] if pb_idx is not None else None,
+                    ) if d is not None
+                ]
+                valuation_date = max(candidate_dates)
+                dividend_yield = None
+                valuation_available = False
+                bond = fast_match_bond(valuation_date)
+                cn10y = bond["cn10y"] if bond else None
+                spread = ratio = dy_pct = spread_pct = None
 
-            dy_pct = calculate_percentile(dividend_yield, dy_slice) if dy_mature and dividend_yield is not None else None
-            spread_pct = calculate_percentile(spread, spread_slice) if spread_mature and spread is not None else None
-            pe_pct = calculate_percentile(pe2, pe_slice) if pe_mature and pe2 is not None else None
-            pb_pct = calculate_percentile(pb, pb_slice) if pb_mature and pb is not None else None
+            if pe_idx is not None:
+                pe2 = pe_vals[pe_idx]
+                pe_date = pe_dates[pe_idx]
+                pe_slice, pe_mature = slice_window(pe_dates, pe_vals, _years_before(pe_date, lookback_years), pe_date)
+                pe_pct = calculate_percentile(pe2, pe_slice) if pe_mature else None
+            else:
+                pe2 = None
+                pe_pct = None
+
+            if pb_idx is not None:
+                pb = pb_vals[pb_idx]
+                pb_date = pb_dates[pb_idx]
+                pb_slice, pb_mature = slice_window(pb_dates, pb_vals, _years_before(pb_date, lookback_years), pb_date)
+                pb_pct = calculate_percentile(pb, pb_slice) if pb_mature else None
+            else:
+                pb = None
+                pb_pct = None
 
             if not valuation_available:
                 scoring_mode = "NONE"
@@ -467,15 +496,15 @@ def replay_scores(
             else:
                 scoring_mode = "MIXED"
 
-            val_metrics_cache[val_idx] = (
-                dividend_yield, pe2, pb, valuation_available, bond, cn10y,
+            val_metrics_cache[cache_key] = (
+                valuation_date, dividend_yield, pe2, pb, valuation_available, bond, cn10y,
                 spread, ratio, dy_pct, spread_pct, pe_pct, pb_pct, scoring_mode,
             )
 
         (
-            dividend_yield, pe2, pb, valuation_available, bond, cn10y,
+            valuation_date, dividend_yield, pe2, pb, valuation_available, bond, cn10y,
             spread, ratio, dy_percentile, spread_percentile, pe_percentile, pb_percentile, scoring_mode,
-        ) = val_metrics_cache[val_idx]
+        ) = val_metrics_cache[cache_key]
 
         current_price = float(close_arr[index])
         ma200 = ma200_series[index]
