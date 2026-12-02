@@ -17,7 +17,7 @@ import sqlite3
 import sys
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -45,6 +45,8 @@ from src.market import (
     LOCAL_CALENDAR_COVERAGE_END,
     LOCAL_CALENDAR_COVERAGE_START,
     _trade_day_cache,
+    calendar_covers,
+    ensure_trade_days_loaded,
 )
 from src.metrics import (
     calculate_52w_drawdown,
@@ -682,6 +684,7 @@ def replay_scores(
                 "level": level,
                 "scoring_mode": scoring_mode,
                 "stale_valuation": stale,
+                "calendar_unavailable": sessions is None or (pb_date is not None and pb_sessions is None),
                 "ma200_deviation": ma_deviation,
                 "ma60_deviation": ma60_deviation,
                 "drawdown_52w": drawdown,
@@ -1106,6 +1109,12 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
     first, last = result["date"].min(), result["date"].max()
     print(f"Available period: {first} → {last}")
     print(f"Observations: {len(result)}")
+    calendar_unavailable = result.get("calendar_unavailable")
+    if calendar_unavailable is not None and calendar_unavailable.any():
+        print(
+            f"XSHG calendar coverage is unavailable for {calendar_unavailable.sum()} observations. "
+            "Valuation or PB freshness could not be verified for those rows."
+        )
     print("\nScore distribution:")
     counts = result["level"].value_counts()
     for _, level, _ in OPPORTUNITY_LEVELS:
@@ -1327,6 +1336,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 earliest,
                 args.price_adjust,
             )
+
+        if not prices.empty:
+            last_price_date = prices["date"].iloc[-1]
+            for boundary in (last_price_date, earliest + timedelta(days=1)):
+                if earliest < boundary <= last_price_date and not calendar_covers(boundary):
+                    asyncio.run(ensure_trade_days_loaded(datetime.combine(boundary, time.min, SHANGHAI_TZ)))
+                    break
 
         market_prices = fetch_market_history() if args.include_market else None
         replay_kwargs = {

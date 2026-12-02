@@ -1,7 +1,9 @@
 import asyncio
 from datetime import date, timedelta
+from unittest.mock import AsyncMock
 
 import pandas as pd
+import pytest
 
 from scripts.analyze_scoring import (
     _fetch_adjusted_history,
@@ -577,3 +579,45 @@ def test_replay_uncovered_calendar_interval_conservatively_marks_stale(monkeypat
     assert row_d2["stale_valuation"] == True  # noqa: E712
     assert pd.isna(row_d2["pb"])
     assert row_d2["pb_score"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("valuation_date", "replay_date", "provider_calls", "calendar_unavailable"),
+    [
+        (date(2026, 11, 30), date(2026, 12, 1), 0, False),
+        (date(2027, 5, 10), date(2027, 5, 11), 1, False),
+        (date(2027, 5, 10), date(2027, 5, 11), 1, True),
+    ],
+    ids=["local-calendar", "provider-calendar", "unavailable-calendar"],
+)
+def test_cli_loads_calendar_only_when_needed_and_reports_missing_coverage(
+    monkeypatch, tmp_path, capsys, valuation_date, replay_date, provider_calls, calendar_unavailable,
+):
+    from scripts import analyze_scoring
+    from src import market
+
+    monkeypatch.setattr(market, "_trade_day_refresh_task", None)
+    for key in ("days", "first", "last", "failed_at", "loaded_on"):
+        monkeypatch.setitem(market._trade_day_cache, key, None)
+    monkeypatch.setitem(market._trade_day_cache, "retry_after", market.CALENDAR_FAILURE_RETRY)
+
+    provider = AsyncMock(return_value=None if calendar_unavailable else {valuation_date, replay_date})
+    monkeypatch.setattr(market, "run_provider_call", provider)
+    prices = pd.DataFrame({"日期": [valuation_date, replay_date], "收盘": [100.0, 100.0]})
+    valuations = [{"valuation_date": valuation_date, "dividend_yield2": 5.2, "pb": 0.75}]
+    bonds = [{"yield_date": valuation_date, "cn10y": 2.1}]
+    monkeypatch.setattr(analyze_scoring, "_fetch_adjusted_history", AsyncMock(return_value=prices))
+    monkeypatch.setattr(analyze_scoring, "load_local_history", lambda *args: (valuations, bonds))
+
+    csv_path = tmp_path / "replay.csv"
+    assert analyze_scoring.main([
+        "--asset", "515180", "--benchmark", "000922",
+        "--start", replay_date.isoformat(), "--csv", str(csv_path),
+    ]) == 0
+
+    row = pd.read_csv(csv_path).iloc[0]
+    assert provider.await_count == provider_calls
+    assert row["stale_valuation"] == calendar_unavailable
+    assert row["calendar_unavailable"] == calendar_unavailable
+    assert row["pb_score"] == (0.0 if calendar_unavailable else 10.0)
+    assert ("XSHG calendar coverage is unavailable" in capsys.readouterr().out) == calendar_unavailable
