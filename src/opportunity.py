@@ -20,6 +20,7 @@ from .config import (
     KEY_HIST_CACHE,
     MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
     OPPORTUNITY_ALERT_COOLDOWN_MINUTES,
+    OPPORTUNITY_ALERT_THRESHOLD,
     OPPORTUNITY_LEVEL_LABELS,
     OPPORTUNITY_MAX_ALERTS_PER_DAY,
     TECHNICAL_BASIS_LABELS,
@@ -902,6 +903,43 @@ def format_briefing_overview(ordered_rules, snapshots: dict) -> str:
             f" · <b>{snap.total_score:.0f}分</b>（{html.escape(level_label)} · 参考 {html.escape(dca_text)}）{badge}"
         )
     return "\n".join(lines) + "\n\n"
+
+
+_ANOMALY_DATA_QUALITIES = frozenset(
+    {
+        "DEGRADED",
+        "VALUATION_UNAVAILABLE",
+        "STALE_VALUATION",
+        "BOND_YIELD_UNAVAILABLE",
+        "INSUFFICIENT_TECHNICAL_HISTORY",
+    }
+)
+
+
+def smart_briefing_triggers(ordered_rules, snapshots: dict) -> tuple[bool, list[str]]:
+    """Return whether smart briefing should push and concise human-readable reasons."""
+    reasons: list[str] = []
+    for rule in ordered_rules:
+        snap = snapshots.get(rule["id"])
+        if snap is None:
+            reasons.append(f"{rule['asset_code']} 查询失败")
+            continue
+        if snap.technical_price_basis != "qfq_realtime" or snap.data_quality in _ANOMALY_DATA_QUALITIES:
+            displayed_quality = (
+                "DEGRADED" if snap.technical_price_basis == "unavailable" else snap.data_quality
+            )
+            reasons.append(
+                f"{snap.asset_code} 数据异常/降级（{_display_label(DATA_QUALITY_LABELS, displayed_quality)}）"
+            )
+            continue
+        min_score = _float_or_none(_row_value(rule, "min_score"))
+        if min_score is None:
+            min_score = float(OPPORTUNITY_ALERT_THRESHOLD)
+        if snap.scoring_mode != "NONE" and snap.total_score >= min_score:
+            reasons.append(
+                f"{snap.asset_code} 达到补仓阈值（{snap.total_score:.0f} ≥ {min_score:g}）"
+            )
+    return bool(reasons), reasons
 
 
 def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optional[str] = None) -> str:

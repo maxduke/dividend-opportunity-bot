@@ -22,6 +22,8 @@ from telegram.ext import ContextTypes
 
 from .config import (
     ADMIN_USER_ID,
+    BRIEFING_DAILY,
+    BRIEFING_SMART,
     CROWDING_LEVEL_LABELS,
     DATA_QUALITY_LABELS,
     ENABLE_INTRADAY_MONITOR,
@@ -59,6 +61,7 @@ from .opportunity import (
     snapshot_dca_action,
     snapshot_risk_warning,
     snapshot_should_persist,
+    smart_briefing_triggers,
     sort_briefing_rules,
 )
 from .presets import resolve_pricing_asset_code
@@ -299,6 +302,19 @@ async def daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
         await _daily_briefing_job(context)
 
 
+def _row_briefing_mode(row) -> int:
+    try:
+        value = row["daily_briefing_enabled"]
+    except (KeyError, IndexError, TypeError):
+        return BRIEFING_DAILY
+    if value is None:
+        return BRIEFING_DAILY
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return BRIEFING_DAILY
+
+
 async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(SHANGHAI_TZ)
     await ensure_trade_days_loaded(now)
@@ -308,11 +324,13 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
         return
 
     enabled_users = db_execute(
-        "SELECT user_id FROM whitelist WHERE daily_briefing_enabled = 1", fetchall=True
+        "SELECT user_id, daily_briefing_enabled FROM whitelist WHERE daily_briefing_enabled IN (1, 2)",
+        fetchall=True,
     ) or []
     if not enabled_users:
         return
-    user_ids = {row["user_id"] for row in enabled_users}
+    user_modes = {row["user_id"]: _row_briefing_mode(row) for row in enabled_users}
+    user_ids = set(user_modes)
     placeholders = ",".join("?" for _ in user_ids)
     rules = db_execute(
         f"SELECT * FROM opportunity_rules WHERE is_active = 1 AND user_id IN ({placeholders})",
@@ -365,7 +383,18 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
     today = now.strftime("%Y年%m月%d日")
     for user_id, user_rules in rules_by_user.items():
         ordered_rules = sort_briefing_rules(user_rules, snapshots)
-        message = f"📰 <b>收盘前红利机会简报（{today}）</b>\n\n"
+        mode = user_modes.get(user_id, BRIEFING_DAILY)
+        if mode == BRIEFING_SMART:
+            should_send, reasons = smart_briefing_triggers(ordered_rules, snapshots)
+            if not should_send:
+                logger.info("静默巡检完成（用户 %s）：未达阈值且数据正常，今日不推送。", user_id)
+                continue
+            message = (
+                f"🔔 <b>收盘前红利机会提醒（{today}）</b>\n"
+                f"触发原因：{html.escape('；'.join(reasons))}\n\n"
+            )
+        else:
+            message = f"📰 <b>收盘前红利机会简报（{today}）</b>\n\n"
         if any(
             snapshots.get(rule["id"]) is not None
             and snapshots[rule["id"]].technical_price_basis == "unavailable"

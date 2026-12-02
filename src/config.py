@@ -184,6 +184,14 @@ HIGH_RISK_WARNING_LABELS = {
     'OVERHEATED_HIGH': '🔥 高位过热区：建议暂停定投，可评估分批止盈',
     'OVERVALUED_HIGH': '⚠️ 高位偏贵区：建议暂停定投，注意回撤风险',
 }
+BRIEFING_OFF = 0
+BRIEFING_DAILY = 1
+BRIEFING_SMART = 2
+BRIEFING_MODE_LABELS = {
+    BRIEFING_OFF: '关闭',
+    BRIEFING_DAILY: '开启（每日推送）',
+    BRIEFING_SMART: '静默巡检（达标/异常才推）',
+}
 
 
 def _valid_briefing_time(value):
