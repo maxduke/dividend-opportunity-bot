@@ -44,6 +44,7 @@ from src.market import (
     CHINA_CALENDAR,
     LOCAL_CALENDAR_COVERAGE_END,
     LOCAL_CALENDAR_COVERAGE_START,
+    _trade_day_cache,
 )
 from src.metrics import (
     calculate_52w_drawdown,
@@ -275,26 +276,78 @@ def _classify_level(
     )
 
 
-def _pre_window_trading_sessions(obs_date: date, first_price_date: date) -> int:
-    """Count XSHG trading sessions strictly between ``obs_date`` and ``first_price_date`` offline."""
-    gap_start = obs_date + timedelta(days=1)
-    gap_end = first_price_date - timedelta(days=1)
-    if gap_start > gap_end:
-        return 0
-    sessions = 0
-    local_start = max(gap_start, LOCAL_CALENDAR_COVERAGE_START)
-    local_end = min(gap_end, LOCAL_CALENDAR_COVERAGE_END)
-    if local_start <= local_end:
-        sessions += len(CHINA_CALENDAR.valid_days(start_date=local_start, end_date=local_end))
-    if gap_start < LOCAL_CALENDAR_COVERAGE_START:
-        before_end = min(gap_end, LOCAL_CALENDAR_COVERAGE_START - timedelta(days=1))
-        if gap_start <= before_end:
-            sessions += len(pd.bdate_range(gap_start, before_end))
-    if gap_end > LOCAL_CALENDAR_COVERAGE_END:
-        after_start = max(gap_start, LOCAL_CALENDAR_COVERAGE_END + timedelta(days=1))
-        if after_start <= gap_end:
-            sessions += len(pd.bdate_range(after_start, gap_end))
-    return sessions
+def _has_weekday(start_d: date, end_d: date) -> bool:
+    if start_d > end_d:
+        return False
+    if (end_d - start_d).days >= 2:
+        return True
+    cursor = start_d
+    while cursor <= end_d:
+        if cursor.weekday() < 5:
+            return True
+        cursor += timedelta(days=1)
+    return False
+
+
+def _build_offline_xshg_session_counter(min_date: date, max_date: date):
+    """Build an offline O(log N) XSHG trading-session counter over ``[min_date, max_date]``.
+
+    Returns ``None`` when any weekday in ``(obs_date, current_date]`` falls outside
+    both the local XSHG calendar and any already-loaded provider trade-day cache
+    (never triggers network calls during replay).
+    """
+    local_start = max(min_date, LOCAL_CALENDAR_COVERAGE_START)
+    local_end = min(max_date, LOCAL_CALENDAR_COVERAGE_END)
+    local_xshg_days = (
+        [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date=local_start, end_date=local_end)]
+        if local_start <= local_end
+        else []
+    )
+
+    raw_cached = _trade_day_cache.get("days")
+    cached_first = _trade_day_cache.get("first")
+    cached_last = _trade_day_cache.get("last")
+    cached_xshg_days = (
+        sorted(raw_cached)
+        if isinstance(raw_cached, set) and cached_first is not None and cached_last is not None
+        else None
+    )
+
+    def sessions_elapsed(obs_date: date, current_date: date) -> Optional[int]:
+        if obs_date > current_date:
+            return None
+        if obs_date == current_date:
+            return 0
+        interval_start = obs_date + timedelta(days=1)
+        interval_end = current_date
+        total = 0
+
+        cov_start = max(interval_start, LOCAL_CALENDAR_COVERAGE_START)
+        cov_end = min(interval_end, LOCAL_CALENDAR_COVERAGE_END)
+        if cov_start <= cov_end:
+            total += bisect_right(local_xshg_days, cov_end) - bisect_left(local_xshg_days, cov_start)
+
+        uncovered_ranges: list[tuple[date, date]] = []
+        if interval_start < LOCAL_CALENDAR_COVERAGE_START:
+            before_end = min(interval_end, LOCAL_CALENDAR_COVERAGE_START - timedelta(days=1))
+            if interval_start <= before_end:
+                uncovered_ranges.append((interval_start, before_end))
+        if interval_end > LOCAL_CALENDAR_COVERAGE_END:
+            after_start = max(interval_start, LOCAL_CALENDAR_COVERAGE_END + timedelta(days=1))
+            if after_start <= interval_end:
+                uncovered_ranges.append((after_start, interval_end))
+
+        for sub_start, sub_end in uncovered_ranges:
+            if not _has_weekday(sub_start, sub_end):
+                continue
+            if cached_xshg_days is not None and cached_first <= sub_start and sub_end <= cached_last:
+                total += bisect_right(cached_xshg_days, sub_end) - bisect_left(cached_xshg_days, sub_start)
+            else:
+                return None
+
+        return total
+
+    return sessions_elapsed
 
 
 def _stale_by_price_sessions(valuation_date: date, current_date: date, price_dates: list[date], maximum: int) -> bool:
@@ -448,7 +501,14 @@ def replay_scores(
         return values_list[lo:hi], span >= minimum_span_years
 
     val_metrics_cache: dict[tuple[Optional[int], Optional[int], Optional[int]], tuple[Any, ...]] = {}
-    pre_window_sessions_cache: dict[date, int] = {}
+    all_calendar_dates = [price_dates[0], price_dates[-1]]
+    for date_list in (dy_dates, pe_dates, pb_dates):
+        if date_list:
+            all_calendar_dates.append(date_list[0])
+            all_calendar_dates.append(date_list[-1])
+    xshg_sessions_elapsed = _build_offline_xshg_session_counter(
+        min(all_calendar_dates), max(all_calendar_dates)
+    )
     output: list[dict[str, Any]] = []
 
     for index, current_date in enumerate(price_dates):
@@ -559,20 +619,14 @@ def replay_scores(
             if rs_pos:
                 relative_strength_60d = rs60_by_date.get(rs_common_dates[rs_pos - 1])
 
-        def _sessions_since(obs_date: date) -> int:
-            pos = bisect_right(price_dates, obs_date)
-            elapsed = (index + 1) - pos
-            if pos == 0 and obs_date < price_dates[0]:
-                pre = pre_window_sessions_cache.get(obs_date)
-                if pre is None:
-                    pre = _pre_window_trading_sessions(obs_date, price_dates[0])
-                    pre_window_sessions_cache[obs_date] = pre
-                elapsed += pre
-            return elapsed
-
-        sessions = _sessions_since(valuation_date)
-        stale = sessions > stale_max_trading_days
-        pb_stale = pb_date is not None and _sessions_since(pb_date) > stale_max_trading_days
+        sessions = xshg_sessions_elapsed(valuation_date, current_date)
+        stale = sessions is None or sessions > stale_max_trading_days
+        pb_sessions = (
+            xshg_sessions_elapsed(pb_date, current_date)
+            if pb_date is not None
+            else None
+        )
+        pb_stale = pb_date is not None and (pb_sessions is None or pb_sessions > stale_max_trading_days)
         effective_pb = None if pb_stale else pb
         effective_pb_percentile = None if pb_stale else pb_percentile
 

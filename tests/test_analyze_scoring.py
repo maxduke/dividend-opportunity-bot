@@ -386,22 +386,22 @@ def test_smart_dca_executes_at_next_session_price_after_signal():
 def test_replay_pe_pb_only_row_does_not_shadow_valid_local_dividend_yield():
     from scripts.analyze_scoring import merge_point_in_time_valuations
 
-    # 2026-11-30 is Monday; build 260 business days ending 2026-12-07 (6 trading days after 11-30).
-    dates = pd.bdate_range(end="2026-12-07", periods=260)
-    d_nov30 = date(2026, 11, 30)
-    d_dec01 = date(2026, 12, 1)
-    d_dec07 = date(2026, 12, 7)
+    # 2025-12-01 is Monday; build 260 business days ending 2025-12-08 (5 XSHG trading days after 12-01).
+    dates = pd.bdate_range(end="2025-12-08", periods=260)
+    d_dec01 = date(2025, 12, 1)
+    d_dec02 = date(2025, 12, 2)
+    d_dec08 = date(2025, 12, 8)
 
     # Low price so technicals alone would score high; DY is needed for valuation_score >= 18.
     prices = pd.DataFrame({"日期": dates, "收盘": [100.0] * 240 + [80.0] * 20})
     local_rows = [
-        {"valuation_date": d_nov30, "dividend_yield1": 5.2, "dividend_yield2": 5.2, "pe2": 9.5, "pb": 0.90},
+        {"valuation_date": d_dec01, "dividend_yield1": 5.2, "dividend_yield2": 5.2, "pe2": 9.5, "pb": 0.90},
     ]
     danjuan_rows = [
-        {"valuation_date": d_dec01, "dividend_yield1": None, "dividend_yield2": None, "pe2": 9.0, "pb": 0.88},
+        {"valuation_date": d_dec02, "dividend_yield1": None, "dividend_yield2": None, "pe2": 9.0, "pb": 0.88},
     ]
     merged = merge_point_in_time_valuations(danjuan_rows, local_rows)
-    bonds = [{"yield_date": d_nov30, "cn10y": 1.8, "source": "chinabond"}]
+    bonds = [{"yield_date": d_dec01, "cn10y": 1.8, "source": "chinabond"}]
 
     result = replay_scores(
         prices,
@@ -412,25 +412,25 @@ def test_replay_pe_pb_only_row_does_not_shadow_valid_local_dividend_yield():
         minimum_span_years=99,
     )
 
-    row_dec01 = result.loc[result["date"] == d_dec01].iloc[0]
-    assert row_dec01["dividend_yield_used"] == 5.2
-    assert row_dec01["valuation_date"] == d_nov30
-    assert row_dec01["stale_valuation"] == False  # noqa: E712
-    assert row_dec01["scoring_mode"] == "ABSOLUTE_FALLBACK"
-    assert row_dec01["pe2"] == 9.0
-    assert row_dec01["pb"] == 0.88
+    row_dec02 = result.loc[result["date"] == d_dec02].iloc[0]
+    assert row_dec02["dividend_yield_used"] == 5.2
+    assert row_dec02["valuation_date"] == d_dec01
+    assert row_dec02["stale_valuation"] == False  # noqa: E712
+    assert row_dec02["scoring_mode"] == "ABSOLUTE_FALLBACK"
+    assert row_dec02["pe2"] == 9.0
+    assert row_dec02["pb"] == 0.88
 
-    # After > 3 trading days from 11-30 (e.g. 12-07 = 5 sessions later), DY becomes stale and caps level at WATCH.
-    row_dec07 = result.loc[result["date"] == d_dec07].iloc[0]
-    assert row_dec07["dividend_yield_used"] == 5.2
-    assert row_dec07["valuation_date"] == d_nov30
-    assert row_dec07["stale_valuation"] == True  # noqa: E712
-    assert row_dec07["level"] == "WATCH"
+    # After > 3 trading days from 12-01 (12-08 = 5 XSHG sessions later), DY becomes stale and caps level at WATCH.
+    row_dec08 = result.loc[result["date"] == d_dec08].iloc[0]
+    assert row_dec08["dividend_yield_used"] == 5.2
+    assert row_dec08["valuation_date"] == d_dec01
+    assert row_dec08["stale_valuation"] == True  # noqa: E712
+    assert row_dec08["level"] == "WATCH"
 
 
 def test_replay_expires_stale_pb_independently_of_fresh_dividend_yield():
-    dates = pd.bdate_range(end="2026-12-02", periods=260)
-    d_target = date(2026, 12, 2)
+    dates = pd.bdate_range(end="2026-09-30", periods=260)
+    d_target = date(2026, 9, 30)
     # Price dips below MA200 so technicals contribute strongly, while DY/spread alone give 16 + 0 = 16 (< 18).
     # An ancient 2021-01-04 PB=0.70 would falsely add 10 pts (lifting valuation_score from 16 to 26 -> MODERATE).
     closes = [100.0] * 240 + [85.0] * 20
@@ -459,7 +459,7 @@ def test_replay_expires_stale_pb_independently_of_fresh_dividend_yield():
     assert row_stale["valuation_score"] == 16.0
     assert row_stale["level"] == "WATCH"
 
-    # Fresh PB on 2026-12-02 still scores full 10 pts and enables MODERATE/STRONG.
+    # Fresh PB on 2026-09-30 still scores full 10 pts and enables MODERATE/STRONG.
     assert row_fresh["pb"] == 0.70
     assert row_fresh["pb_score"] == 10.0
     assert row_fresh["valuation_score"] == 26.0
@@ -490,3 +490,90 @@ def test_replay_pre_window_holiday_gap_uses_xshg_calendar():
     assert row_after["pb_score"] == 10.0
     assert row_after["valuation_score"] == row_with["valuation_score"]
     assert row_after["level"] == row_with["level"]
+
+
+def test_replay_missing_interior_bars_still_expires_pb_and_dy_by_xshg_calendar():
+    # 2024-10-08 -> 2024-10-15 spans 5 XSHG trading days (> 3 max), even if 4 interior bars are dropped.
+    warmup = pd.bdate_range(end="2024-09-30", periods=255)
+    full_tail = [
+        date(2024, 10, 8),
+        date(2024, 10, 9),
+        date(2024, 10, 10),
+        date(2024, 10, 11),
+        date(2024, 10, 14),
+        date(2024, 10, 15),
+    ]
+    sparse_tail = [date(2024, 10, 8), date(2024, 10, 15)]
+
+    full_dates = [d.date() for d in warmup] + full_tail
+    sparse_dates = [d.date() for d in warmup] + sparse_tail
+    prices_full = pd.DataFrame({"日期": full_dates, "收盘": [100.0] * 240 + [85.0] * (len(full_dates) - 240)})
+    prices_sparse = pd.DataFrame({"日期": sparse_dates, "收盘": [100.0] * 240 + [85.0] * (len(sparse_dates) - 240)})
+
+    # PB from 2024-10-08 is stale on 2024-10-15 (5 sessions), while DY on 2024-10-15 is fresh.
+    valuations = [
+        {"valuation_date": date(2024, 10, 8), "dividend_yield2": 4.6, "pb": 0.70},
+        {"valuation_date": date(2024, 10, 15), "dividend_yield2": 4.6, "pb": None},
+    ]
+    bonds = [{"yield_date": date(2024, 10, 15), "cn10y": 3.5, "source": "chinabond"}]
+    kwargs = dict(stale_max_trading_days=3, minimum_observations=999, minimum_span_years=99)
+
+    res_full = replay_scores(prices_full, valuations, bonds, **kwargs)
+    res_sparse = replay_scores(prices_sparse, valuations, bonds, **kwargs)
+
+    row_full = res_full.loc[res_full["date"] == date(2024, 10, 15)].iloc[0]
+    row_sparse = res_sparse.loc[res_sparse["date"] == date(2024, 10, 15)].iloc[0]
+
+    for row in (row_full, row_sparse):
+        assert row["stale_valuation"] == False  # noqa: E712
+        assert pd.isna(row["pb"])
+        assert row["pb_score"] == 0.0
+        assert row["valuation_score"] == 16.0
+        assert row["level"] == "WATCH"
+
+    # Also verify DY staleness when 4 interior bars are missing (2024-10-08 DY on 2024-10-15).
+    res_sparse_dy = replay_scores(
+        prices_sparse,
+        [{"valuation_date": date(2024, 10, 8), "dividend_yield2": 5.2, "pb": 0.70}],
+        [{"yield_date": date(2024, 10, 8), "cn10y": 1.8, "source": "chinabond"}],
+        **kwargs,
+    )
+    row_sparse_dy = res_sparse_dy.loc[res_sparse_dy["date"] == date(2024, 10, 15)].iloc[0]
+    assert row_sparse_dy["stale_valuation"] == True  # noqa: E712
+    assert row_sparse_dy["pb_score"] == 0.0
+    assert row_sparse_dy["level"] == "WATCH"
+
+
+def test_replay_uncovered_calendar_interval_conservatively_marks_stale(monkeypatch):
+    from src import market
+
+    # Ensure provider trade-day cache is empty so dates beyond LOCAL_CALENDAR_COVERAGE_END are uncovered.
+    monkeypatch.setitem(market._trade_day_cache, "days", None)
+    monkeypatch.setitem(market._trade_day_cache, "first", None)
+    monkeypatch.setitem(market._trade_day_cache, "last", None)
+
+    d1 = date(2027, 5, 10)  # Monday, beyond local XSHG coverage
+    d2 = date(2027, 5, 11)  # Tuesday
+    prices = pd.DataFrame({"日期": [d1, d2], "收盘": [100.0, 100.0]})
+    valuations = [{"valuation_date": d1, "dividend_yield2": 5.2, "pb": 0.75}]
+    bonds = [{"yield_date": d1, "cn10y": 1.8, "source": "chinabond"}]
+
+    result = replay_scores(
+        prices,
+        valuations,
+        bonds,
+        stale_max_trading_days=3,
+        minimum_observations=999,
+        minimum_span_years=99,
+    )
+    row_d1 = result.loc[result["date"] == d1].iloc[0]
+    row_d2 = result.loc[result["date"] == d2].iloc[0]
+
+    # Same-day observation has 0 sessions elapsed -> valid even outside calendar coverage.
+    assert row_d1["stale_valuation"] == False  # noqa: E712
+    assert row_d1["pb_score"] == 10.0
+
+    # Uncovered multi-day weekday interval -> unknown freshness -> conservatively marked stale.
+    assert row_d2["stale_valuation"] == True  # noqa: E712
+    assert pd.isna(row_d2["pb"])
+    assert row_d2["pb_score"] == 0.0
