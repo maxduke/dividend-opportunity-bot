@@ -534,7 +534,7 @@ async def _enrich_csi_frame_with_pb(
     etf_pb = _as_number(etf_frame["pb"].iloc[-1])
     raw_date = etf_frame["日期"].iloc[-1] if "日期" in etf_frame.columns else None
     etf_date = _as_date(raw_date)
-    if etf_pb is None or etf_date is None:
+    if etf_pb is None or etf_pb <= 0 or etf_date is None:
         return frame
 
     result = frame.copy()

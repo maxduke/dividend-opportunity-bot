@@ -220,7 +220,8 @@ def test_high_risk_warning_and_dca_recommendation():
     )
     assert recommend_dca_action("MODERATE", scoring_mode="ABSOLUTE_FALLBACK", data_quality="INSUFFICIENT_VALUATION_HISTORY") == "1.5x"
 
-    # Incomplete valuation components (e.g. missing PB) must not trigger valuation-based OVERVALUED_HIGH.
+    # Incomplete valuation components (e.g. missing PB) must not trigger valuation-based OVERVALUED_HIGH,
+    # or score-based OVERHEATED_HIGH, while low DY percentile + overheat still triggers OVERHEATED_HIGH.
     assert (
         assess_high_risk_warning(
             valuation_components_complete=False,
@@ -231,6 +232,27 @@ def test_high_risk_warning_and_dca_recommendation():
         )
         is None
     )
+    assert (
+        assess_high_risk_warning(
+            valuation_components_complete=False,
+            valuation_score=8.0,
+            dividend_yield_percentile=0.50,
+            ma200_deviation=0.0298,
+            crowding_ratio=1.80,
+            total_score=20.0,
+        )
+        is None
+    )
+    overheat_by_dy_pct = assess_high_risk_warning(
+        valuation_components_complete=False,
+        valuation_score=8.0,
+        dividend_yield_percentile=0.0038,
+        ma200_deviation=0.0298,
+        crowding_ratio=1.80,
+        total_score=20.0,
+    )
+    assert overheat_by_dy_pct == "OVERHEATED_HIGH"
+    assert recommend_dca_action("NEUTRAL", risk_warning=overheat_by_dy_pct) == "暂停定投/评估止盈"
     assert recommend_dca_action("NEUTRAL", risk_warning=None) == "0.5x/观望"
 
     # Normal Smart DCA sizing hints

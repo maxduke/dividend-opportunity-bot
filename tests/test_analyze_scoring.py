@@ -426,3 +426,42 @@ def test_replay_pe_pb_only_row_does_not_shadow_valid_local_dividend_yield():
     assert row_dec07["valuation_date"] == d_nov30
     assert row_dec07["stale_valuation"] == True  # noqa: E712
     assert row_dec07["level"] == "WATCH"
+
+
+def test_replay_expires_stale_pb_independently_of_fresh_dividend_yield():
+    dates = pd.bdate_range(end="2026-12-02", periods=260)
+    d_target = date(2026, 12, 2)
+    # Price dips below MA200 so technicals contribute strongly, while DY/spread alone give 16 + 0 = 16 (< 18).
+    # An ancient 2021-01-04 PB=0.70 would falsely add 10 pts (lifting valuation_score from 16 to 26 -> MODERATE).
+    closes = [100.0] * 240 + [85.0] * 20
+    prices = pd.DataFrame({"日期": dates, "收盘": closes})
+    valuations_stale_pb = [
+        {"valuation_date": date(2021, 1, 4), "dividend_yield2": None, "pb": 0.70},
+        {"valuation_date": d_target, "dividend_yield2": 4.6, "pb": None},
+    ]
+    valuations_fresh_pb = [
+        {"valuation_date": date(2021, 1, 4), "dividend_yield2": None, "pb": 0.70},
+        {"valuation_date": d_target, "dividend_yield2": 4.6, "pb": 0.70},
+    ]
+    bonds = [{"yield_date": d_target, "cn10y": 3.5, "source": "chinabond"}]
+
+    kwargs = dict(stale_max_trading_days=3, minimum_observations=999, minimum_span_years=99)
+    res_stale = replay_scores(prices, valuations_stale_pb, bonds, **kwargs)
+    res_fresh = replay_scores(prices, valuations_fresh_pb, bonds, **kwargs)
+
+    row_stale = res_stale.loc[res_stale["date"] == d_target].iloc[0]
+    row_fresh = res_fresh.loc[res_fresh["date"] == d_target].iloc[0]
+
+    # Fresh DY is NOT stale, while 2021-01-04 PB IS stale -> treated as missing (pb_score == 0.0).
+    assert row_stale["stale_valuation"] == False  # noqa: E712
+    assert pd.isna(row_stale["pb"])
+    assert row_stale["pb_score"] == 0.0
+    assert row_stale["valuation_score"] == 16.0
+    assert row_stale["level"] == "WATCH"
+
+    # Fresh PB on 2026-12-02 still scores full 10 pts and enables MODERATE/STRONG.
+    assert row_fresh["pb"] == 0.70
+    assert row_fresh["pb_score"] == 10.0
+    assert row_fresh["valuation_score"] == 26.0
+    assert row_fresh["total_score"] == row_stale["total_score"] + 10.0
+    assert row_fresh["level"] in {"MODERATE", "STRONG"}

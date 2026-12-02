@@ -1014,6 +1014,73 @@ def test_missing_pb_does_not_trigger_overvalued_high_or_pause_dca(monkeypatch, m
     assert any("PB 缺失" in note for note in snap_without_pb.data_notes)
 
 
+def test_missing_pb_still_allows_low_dy_percentile_plus_overheat_warning(monkeypatch, mock_calendar_preload):
+    from src.opportunity import snapshot_dca_action, snapshot_risk_warning
+
+    dates = pd.bdate_range("2025-07-01", periods=300)
+    today_date = dates[-1].date()
+    # Mild MA200 deviation (~+3%, below +10% stretch threshold), overheated crowding (1.80x).
+    closes = [1.00] * 299 + [1.03]
+    amounts = [100.0] * 279 + [180.0] * 20 + [15.0]
+    history = pd.DataFrame({"收盘": closes, "成交额": amounts}, index=dates)
+    history.attrs.update(price_basis="qfq", price_basis_asof=today_date.isoformat())
+
+    # Mature 2.2-year valuation history where current DY=2.0% is at the lowest percentile (< 1%).
+    hist_start = today_date - timedelta(days=800)
+    val_history = [
+        {
+            "valuation_date": (hist_start + timedelta(days=round(i * 800 / 299))).isoformat(),
+            "dividend_yield1": 4.0 + i * 0.01,
+            "dividend_yield2": 4.0 + i * 0.01,
+            "pe2": 10.0,
+            "pb": None,
+        }
+        for i in range(299)
+    ]
+    current_val = {
+        "valuation_date": today_date.isoformat(),
+        "dividend_yield1": 2.0,
+        "dividend_yield2": 2.0,
+        "pe1": 14.0,
+        "pe2": 14.0,
+        "pb": None,
+    }
+    val_history.append(current_val)
+    bond_history = [
+        {"yield_date": row["valuation_date"], "cn10y": 1.8, "source": "chinabond"}
+        for row in val_history
+    ]
+
+    from src.data_fetcher import RealtimeQuote
+
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922")
+    now_ts = datetime.combine(today_date, datetime.min.time()).replace(
+        hour=14, minute=50, tzinfo=ZoneInfo("Asia/Shanghai")
+    )
+    monkeypatch.setattr("src.opportunity._now", lambda: now_ts)
+    monkeypatch.setattr("src.opportunity.get_cached_valuation", AsyncMock(return_value=current_val))
+    monkeypatch.setattr("src.opportunity.get_cached_cn10y", AsyncMock(return_value=bond_history[-1]))
+    monkeypatch.setattr("src.opportunity.get_valuation_history", lambda *args: val_history)
+    monkeypatch.setattr("src.opportunity.get_bond_history", lambda *args, **kwargs: bond_history)
+    monkeypatch.setattr("src.opportunity.trading_sessions_elapsed", lambda *args: 0)
+
+    snap = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=RealtimeQuote(1.03, now_ts),
+            hist_df=history,
+        )
+    )
+    assert snap.data_quality == "OK"
+    assert snap.pb is None
+    assert snap.dividend_yield_percentile is not None and snap.dividend_yield_percentile < 0.01
+    assert snap.crowding_ratio == pytest.approx(1.80)
+    assert snap.ma200_deviation is not None and snap.ma200_deviation < 0.10
+    assert snapshot_risk_warning(snap) == "OVERHEATED_HIGH"
+    assert snapshot_dca_action(snap) == "暂停定投/评估止盈"
+
+
 def test_history_request_spanning_close_uses_request_start_timestamp(monkeypatch, mock_calendar_preload):
     from src import data_fetcher
 

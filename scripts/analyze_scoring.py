@@ -402,7 +402,7 @@ def replay_scores(
         if row.get("pe2") is not None:
             pe_dates.append(vd)
             pe_vals.append(row["pe2"])
-        if row.get("pb") is not None:
+        if row.get("pb") is not None and row["pb"] > 0:
             pb_dates.append(vd)
             pb_vals.append(row["pb"])
 
@@ -485,6 +485,7 @@ def replay_scores(
                 pb_pct = calculate_percentile(pb, pb_slice) if pb_mature else None
             else:
                 pb = None
+                pb_date = None
                 pb_pct = None
 
             if not valuation_available:
@@ -497,12 +498,12 @@ def replay_scores(
                 scoring_mode = "MIXED"
 
             val_metrics_cache[cache_key] = (
-                valuation_date, dividend_yield, pe2, pb, valuation_available, bond, cn10y,
+                valuation_date, dividend_yield, pe2, pb, pb_date, valuation_available, bond, cn10y,
                 spread, ratio, dy_pct, spread_pct, pe_pct, pb_pct, scoring_mode,
             )
 
         (
-            valuation_date, dividend_yield, pe2, pb, valuation_available, bond, cn10y,
+            valuation_date, dividend_yield, pe2, pb, pb_date, valuation_available, bond, cn10y,
             spread, ratio, dy_percentile, spread_percentile, pe_percentile, pb_percentile, scoring_mode,
         ) = val_metrics_cache[cache_key]
 
@@ -530,12 +531,24 @@ def replay_scores(
             if rs_pos:
                 relative_strength_60d = rs60_by_date.get(rs_common_dates[rs_pos - 1])
 
-        sessions = (index + 1) - bisect_right(price_dates, valuation_date)
+        def _sessions_since(obs_date: date) -> int:
+            pos = bisect_right(price_dates, obs_date)
+            elapsed = (index + 1) - pos
+            if pos == 0 and obs_date < price_dates[0]:
+                elapsed += len(
+                    pd.bdate_range(obs_date + timedelta(days=1), price_dates[0] - timedelta(days=1))
+                )
+            return elapsed
+
+        sessions = _sessions_since(valuation_date)
         stale = sessions > stale_max_trading_days
+        pb_stale = pb_date is not None and _sessions_since(pb_date) > stale_max_trading_days
+        effective_pb = None if pb_stale else pb
+        effective_pb_percentile = None if pb_stale else pb_percentile
 
         dividend_yield_score = score_dividend_yield(dividend_yield, dy_percentile)
         spread_score = score_dividend_bond_spread(spread, ratio, spread_percentile)
-        pb_score = score_pb(pb, pb_percentile)
+        pb_score = score_pb(effective_pb, effective_pb_percentile)
         ma200_score = score_ma200(ma_deviation)
         rsi14_score = score_rsi14(rsi14)
         crowding_subscore = score_crowding(crowding_ratio)
@@ -562,14 +575,14 @@ def replay_scores(
                 "cn10y_source": bond.get("source") if bond else None,
                 "dividend_yield_used": dividend_yield,
                 "pe2": pe2,
-                "pb": pb,
+                "pb": effective_pb,
                 "cn10y": cn10y,
                 "dividend_bond_spread": spread,
                 "dividend_bond_ratio": ratio,
                 "dividend_yield_percentile": dy_percentile,
                 "spread_percentile": spread_percentile,
                 "pe_percentile": pe_percentile,
-                "pb_percentile": pb_percentile,
+                "pb_percentile": effective_pb_percentile,
                 "dividend_yield_score": dividend_yield_score,
                 "spread_score": spread_score,
                 "pb_score": pb_score,
@@ -808,7 +821,7 @@ def _danjuan_row_date(row: Mapping[str, Any]) -> Optional[date]:
     ts = row.get("ts")
     if ts is not None:
         try:
-            return pd.to_datetime(ts, unit="ms", utc=True).tz_convert(SHANGHAI_TZ).date()
+            return pd.to_datetime(float(ts), unit="ms", utc=True).tz_convert(SHANGHAI_TZ).date()
         except (TypeError, ValueError, OverflowError):
             pass
     return _as_date(row.get("date"))

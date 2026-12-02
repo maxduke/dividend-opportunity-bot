@@ -408,10 +408,13 @@ def assess_high_risk_warning(
     crowd = _finite_float(crowding_ratio)
     tot = _finite_float(total_score)
 
-    expensive = valuation_components_complete and (
-        (val_s is not None and val_s <= HIGH_RISK_VALUATION_SCORE_MAX)
-        or (dy_pct is not None and dy_pct < HIGH_RISK_DY_PERCENTILE_MAX)
+    expensive_by_score = (
+        valuation_components_complete
+        and val_s is not None
+        and val_s <= HIGH_RISK_VALUATION_SCORE_MAX
     )
+    expensive_by_dy_pct = dy_pct is not None and dy_pct < HIGH_RISK_DY_PERCENTILE_MAX
+    expensive = expensive_by_score or expensive_by_dy_pct
     stretched = ma_dev is not None and ma_dev >= HIGH_RISK_MA200_DEVIATION_MIN
     overheated = crowd is not None and crowd >= CROWDING_OVERHEAT_THRESHOLD
 
