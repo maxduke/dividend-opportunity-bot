@@ -7,7 +7,7 @@ import logging
 import math
 import re
 from bisect import bisect_right
-from collections import Counter
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -373,20 +373,37 @@ def _fetch_tencent_batch_quotes_sync(symbols: list[str], timeout: float = 10.0) 
     return "\n".join(chunks)
 
 
+MIN_HOLDINGS_COVERAGE_WEIGHT = 50.0
+
+
+def _as_date(value) -> Optional[date]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, pd.Timestamp):
+        return None if pd.isna(value) else value.date()
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        parsed = pd.to_datetime(value, errors="coerce")
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return None if pd.isna(parsed) else parsed.date()
+
+
 def compute_weighted_valuation(
     holdings: list[dict],
     quotes: dict[str, dict],
     benchmark_code: str,
     benchmark_name: str,
 ) -> Optional[pd.DataFrame]:
-    """Compute portfolio-weighted DY and harmonic PE/PB from constituent quotes."""
+    """Compute same-date portfolio-weighted DY and harmonic PE/PB from constituent quotes."""
     if not holdings or not quotes:
         return None
 
-    w_dy = s_dy = 0.0
-    w_pe = s_ep = 0.0
-    w_pb = s_bp = 0.0
-    dates: list[date] = []
+    entries: list[tuple[date, float, Optional[float], Optional[float], Optional[float]]] = []
+    dy_weight_by_date: dict[date, float] = defaultdict(float)
 
     for holding in holdings:
         symbol = _to_tencent_symbol(holding.get("stock_code", ""))
@@ -396,36 +413,59 @@ def compute_weighted_valuation(
         quote = quotes.get(symbol)
         if not quote:
             continue
-        if quote.get("date") is not None:
-            dates.append(quote["date"])
-        dy = quote.get("dy_ttm")
-        if dy is not None and dy >= 0:
-            w_dy += weight
-            s_dy += weight * dy
-        pe = quote.get("pe_ttm")
-        if pe is not None and pe > 0:
-            w_pe += weight
-            s_ep += weight / pe
-        pb = quote.get("pb")
-        if pb is not None and pb > 0:
-            w_pb += weight
-            s_bp += weight / pb
+        quote_date = _as_date(quote.get("date"))
+        if quote_date is None:
+            continue
+        dy = _as_number(quote.get("dy_ttm"))
+        valid_dy = dy if (dy is not None and dy >= 0) else None
+        pe = _as_number(quote.get("pe_ttm"))
+        valid_pe = pe if (pe is not None and pe > 0) else None
+        pb = _as_number(quote.get("pb"))
+        valid_pb = pb if (pb is not None and pb > 0) else None
+        entries.append((quote_date, weight, valid_dy, valid_pe, valid_pb))
+        if valid_dy is not None:
+            dy_weight_by_date[quote_date] += weight
 
-    if w_dy < 50.0 or not dates:
+    eligible_dates = [
+        d for d, total_weight in dy_weight_by_date.items()
+        if total_weight >= MIN_HOLDINGS_COVERAGE_WEIGHT
+    ]
+    if not eligible_dates:
+        best_date = max(dy_weight_by_date, key=lambda d: (dy_weight_by_date[d], d), default=None)
+        best_weight = dy_weight_by_date.get(best_date, 0.0) if best_date is not None else 0.0
         logger.warning(
-            "[VALUATION] %s 持仓加权估值覆盖不足: 有效股息率权重=%.2f%%, 有效日期数=%s",
+            "[VALUATION] %s 持仓加权估值同日覆盖不足: 最高单日股息率权重=%.2f%% (日期=%s, 日期数=%s)",
             benchmark_code,
-            w_dy,
-            len(dates),
+            best_weight,
+            best_date.isoformat() if best_date is not None else "暂无",
+            len(dy_weight_by_date),
         )
         return None
 
-    # Mode of constituent trade dates, breaking ties in favor of the latest date.
-    counts = Counter(dates)
-    valuation_date = max(counts, key=lambda d: (counts[d], d))
+    valuation_date = max(eligible_dates, key=lambda d: (dy_weight_by_date[d], d))
+
+    w_dy = s_dy = 0.0
+    w_pe = s_ep = 0.0
+    w_pb = s_bp = 0.0
+    for entry_date, weight, valid_dy, valid_pe, valid_pb in entries:
+        if entry_date != valuation_date:
+            continue
+        if valid_dy is not None:
+            w_dy += weight
+            s_dy += weight * valid_dy
+        if valid_pe is not None:
+            w_pe += weight
+            s_ep += weight / valid_pe
+        if valid_pb is not None:
+            w_pb += weight
+            s_bp += weight / valid_pb
+
+    if w_dy < MIN_HOLDINGS_COVERAGE_WEIGHT:
+        return None
+
     dy_val = round(s_dy / w_dy, 4)
-    pe_val = round(w_pe / s_ep, 4) if s_ep > 0 else None
-    pb_val = round(w_pb / s_bp, 4) if s_bp > 0 else None
+    pe_val = round(w_pe / s_ep, 4) if w_pe >= MIN_HOLDINGS_COVERAGE_WEIGHT and s_ep > 0 else None
+    pb_val = round(w_pb / s_bp, 4) if w_pb >= MIN_HOLDINGS_COVERAGE_WEIGHT and s_bp > 0 else None
 
     return pd.DataFrame(
         [
@@ -493,23 +533,24 @@ async def _enrich_csi_frame_with_pb(
         return frame
     etf_pb = _as_number(etf_frame["pb"].iloc[-1])
     raw_date = etf_frame["日期"].iloc[-1] if "日期" in etf_frame.columns else None
-    etf_date = raw_date.date() if isinstance(raw_date, pd.Timestamp) else raw_date
-    if etf_pb is None or not isinstance(etf_date, date):
+    etf_date = _as_date(raw_date)
+    if etf_pb is None or etf_date is None:
         return frame
 
     result = frame.copy()
     if "pb" not in result.columns:
         result["pb"] = None
-    row_dates = result["日期"].map(lambda d: d.date() if isinstance(d, pd.Timestamp) else d)
+    row_dates = result["日期"].map(_as_date)
     matched = row_dates == etf_date
-    if matched.any():
-        result.loc[matched, "pb"] = etf_pb
-        return result
-    valid_dates = [d for d in row_dates if isinstance(d, date)]
-    if valid_dates:
-        latest_date = max(valid_dates)
-        if abs((etf_date - latest_date).days) <= 3:
-            result.loc[row_dates == latest_date, "pb"] = etf_pb
+    fill_mask = matched & result["pb"].isna()
+    if fill_mask.any():
+        result.loc[fill_mask, "pb"] = etf_pb
+    elif not matched.any():
+        logger.info(
+            "[VALUATION] %s 持仓 PB 日期(%s)与中证估值日期不匹配，跳过 PB 补充",
+            meta.benchmark_code,
+            etf_date.isoformat(),
+        )
     return result
 
 

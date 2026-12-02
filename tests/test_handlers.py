@@ -159,8 +159,8 @@ def test_addop_initial_snapshot_is_critical(monkeypatch):
     asyncio.run(handlers._add_opportunity_rule(update, context, tuple(context.args)))
 
     save.assert_called_once_with(snapshot, critical=True)
-    assert "last_monitor_score, last_monitor_level" in writes[0][0]
-    assert writes[0][1][-7:-2] == (72, "STRONG", snapshot.snapshot_at, 72, "STRONG")
+    assert "last_monitor_score, last_monitor_level, last_monitor_model" in writes[0][0]
+    assert writes[0][1][-8:-2] == (72, "STRONG", snapshot.snapshot_at, 72, "STRONG", "v2")
     assert "监控已创建" in sent_message.edit_text.await_args.args[0]
     assert "盘中自动告警" in sent_message.edit_text.await_args.args[0]
     assert context.bot_data["quote_failure_counts"] == {}
@@ -211,9 +211,10 @@ def test_opon_evaluates_and_stores_immediate_baseline(monkeypatch):
     assert db.call_count == 1
     assert "SET is_active = 1" in db.call_args_list[0].args[0]
     assert "last_monitor_score = ?, last_monitor_level = ?" in db.call_args_list[0].args[0]
+    assert "last_monitor_model = ?" in db.call_args_list[0].args[0]
     assert "last_score = NULL" not in db.call_args_list[0].args[0]
     assert db.call_args_list[0].args[1][:2] == (73, "STRONG")
-    assert db.call_args_list[0].args[1][2:5] == (snapshot.snapshot_at, 73, "STRONG")
+    assert db.call_args_list[0].args[1][2:6] == (snapshot.snapshot_at, 73, "STRONG", "v2")
 
 
 @pytest.mark.parametrize('intraday,subscribed,times,manual,button', [

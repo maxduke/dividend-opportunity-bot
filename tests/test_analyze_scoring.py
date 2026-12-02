@@ -213,3 +213,171 @@ def test_v2_replay_no_lookahead_and_smart_dca(capsys):
     assert "pb_score:" in output
     assert "crowding_subscore:" in output
     assert "Smart DCA vs Fixed DCA" in output
+
+
+def test_danjuan_research_history_has_no_future_dy_backprojection_and_merges_local_dy(monkeypatch):
+    import scripts.analyze_scoring as analyze_scoring
+
+    ts_1 = int(pd.Timestamp("2025-01-03 00:00:00+08:00").timestamp() * 1000)
+    ts_2 = int(pd.Timestamp("2025-01-10 00:00:00+08:00").timestamp() * 1000)
+    ts_detail = int(pd.Timestamp("2025-01-17 00:00:00+08:00").timestamp() * 1000)
+
+    pe_hist = {"data": {"index_eva_pe_growths": [{"ts": ts_1, "pe": 8.0}, {"ts": ts_2, "pe": 8.5}]}}
+    pb_hist = {"data": {"index_eva_pb_growths": [{"ts": ts_1, "pb": 0.80}, {"ts": ts_2, "pb": 0.85}]}}
+    detail_a = {"data": {"name": "中证红利", "pe": 10.0, "pb": 0.95, "yeild": 0.045, "ts": ts_detail}}
+    detail_b = {"data": {"name": "中证红利", "pe": 15.0, "pb": 1.20, "yeild": 0.080, "ts": ts_detail}}
+
+    rows_a = analyze_scoring.build_danjuan_research_history("SH000922", detail_a, pe_hist, pb_hist)
+    rows_b = analyze_scoring.build_danjuan_research_history("SH000922", detail_b, pe_hist, pb_hist)
+
+    assert len(rows_a) == 3
+    # Earlier rows must not receive DY back-projected from detail_a vs detail_b.
+    for idx in (0, 1):
+        assert rows_a[idx]["dividend_yield1"] is None
+        assert rows_a[idx]["dividend_yield2"] is None
+        assert rows_a[idx] == rows_b[idx]
+    assert rows_a[2]["valuation_date"] == date(2025, 1, 17)
+    assert rows_a[2]["dividend_yield2"] == 4.5
+    assert rows_b[2]["dividend_yield2"] == 8.0
+
+    # fetch_danjuan_research_history delegates without future leakage.
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, **kwargs):
+        if "detail" in url:
+            return FakeResp(detail_a)
+        if "pe_history" in url:
+            return FakeResp(pe_hist)
+        return FakeResp(pb_hist)
+
+    monkeypatch.setattr(analyze_scoring.requests, "get", fake_get)
+    fetched = analyze_scoring.fetch_danjuan_research_history("SH000922")
+    assert fetched == rows_a
+
+    # Point-in-time local DY merges strictly by matching date, never leaking backward.
+    local_rows = [
+        {"valuation_date": date(2025, 1, 10), "dividend_yield1": 5.1, "dividend_yield2": 5.2},
+        {"valuation_date": date(2025, 1, 20), "dividend_yield1": 4.9, "dividend_yield2": 5.0},
+    ]
+    merged = analyze_scoring.merge_point_in_time_valuations(rows_a, local_rows)
+    by_date = {row["valuation_date"]: row for row in merged}
+    assert by_date[date(2025, 1, 3)]["dividend_yield2"] is None
+    assert by_date[date(2025, 1, 10)]["dividend_yield2"] == 5.2
+    assert by_date[date(2025, 1, 10)]["pe2"] == 8.5
+    assert by_date[date(2025, 1, 20)]["dividend_yield2"] == 5.0
+
+
+def test_mature_percentile_replay_signal_invariance_to_future_inputs():
+    dates = pd.bdate_range("2022-01-03", periods=900)
+    target = dates[750].date()
+
+    prices = pd.DataFrame(
+        {
+            "日期": dates,
+            "收盘": [100.0 + (i % 30) * 0.5 for i in range(len(dates))],
+            "成交额": [100.0 + (i % 10) * 5.0 for i in range(len(dates))],
+        }
+    )
+    market_prices = pd.DataFrame(
+        {"日期": dates, "收盘": [3500.0 + (i % 25) * 10.0 for i in range(len(dates))]}
+    )
+    valuations = [
+        {
+            "valuation_date": d.date(),
+            "dividend_yield2": 4.0 + (i % 20) * 0.1,
+            "pe2": 7.5 + (i % 15) * 0.2,
+            "pb": 0.75 + (i % 12) * 0.03,
+        }
+        for i, d in enumerate(dates)
+    ]
+    bonds = [
+        {"yield_date": d.date(), "cn10y": 2.0 + (i % 10) * 0.05, "source": "chinabond"}
+        for i, d in enumerate(dates)
+    ]
+
+    changed_prices = prices.copy()
+    changed_prices.loc[changed_prices["日期"] > pd.Timestamp(target), "收盘"] = 999.0
+    changed_prices.loc[changed_prices["日期"] > pd.Timestamp(target), "成交额"] = 99999.0
+    changed_market = market_prices.copy()
+    changed_market.loc[changed_market["日期"] > pd.Timestamp(target), "收盘"] = 9999.0
+    changed_valuations = [
+        {
+            "valuation_date": row["valuation_date"],
+            "dividend_yield2": 99.0 if row["valuation_date"] > target else row["dividend_yield2"],
+            "pe2": 99.0 if row["valuation_date"] > target else row["pe2"],
+            "pb": 9.9 if row["valuation_date"] > target else row["pb"],
+        }
+        for row in valuations
+    ]
+    changed_bonds = [
+        {
+            "yield_date": row["yield_date"],
+            "cn10y": 15.0 if row["yield_date"] > target else row["cn10y"],
+            "source": row["source"],
+        }
+        for row in bonds
+    ]
+
+    before = replay_scores(prices, valuations, bonds, market_prices=market_prices)
+    after = replay_scores(changed_prices, changed_valuations, changed_bonds, market_prices=changed_market)
+
+    assert "PERCENTILE" in before["scoring_mode"].values
+    before_upto = before[before["date"] <= target].reset_index(drop=True)
+    after_upto = after[after["date"] <= target].reset_index(drop=True)
+    signal_cols = [
+        "date",
+        "scoring_mode",
+        "dividend_yield_percentile",
+        "spread_percentile",
+        "pb_percentile",
+        "dividend_yield_score",
+        "spread_score",
+        "pb_score",
+        "ma200_score",
+        "rsi14_score",
+        "crowding_subscore",
+        "total_score",
+        "level",
+    ]
+    pd.testing.assert_frame_equal(before_upto[signal_cols], after_upto[signal_cols])
+
+
+def test_smart_dca_executes_at_next_session_price_after_signal():
+    from scripts.analyze_scoring import simulate_smart_dca
+
+    # Day 0 has signal RARE (3x) -> executes on Day 1 at price 50.0.
+    # Day 1 has signal NEUTRAL (0.5x) -> changing Day 1's level must NOT affect Day 0's fill!
+    # Day 2 has signal STRONG (2x) -> on final row, no next trading day exists so it is not executed.
+    base = pd.DataFrame(
+        {
+            "price": [100.0, 50.0, 100.0],
+            "level": ["RARE", "NEUTRAL", "STRONG"],
+        }
+    )
+    changed_next_day_level = pd.DataFrame(
+        {
+            "price": [100.0, 50.0, 100.0],
+            "level": ["RARE", "RARE", "NEUTRAL"],
+        }
+    )
+
+    dca1 = simulate_smart_dca(base, freq_days=2)
+    dca2 = simulate_smart_dca(changed_next_day_level, freq_days=2)
+    assert dca1 is not None
+    assert dca1 == dca2
+    # Only 1 fill occurred (signal on idx 0 filled at idx 1 price=50.0 -> 3.0 invested, 0.06 shares).
+    assert dca1["contributions"] == 1
+    assert dca1["fixed_invested"] == 1.0
+    assert dca1["fixed_avg_cost"] == 50.0
+    assert dca1["smart_invested"] == 3.0
+    assert dca1["smart_avg_cost"] == 50.0
+    assert dca1["smart_value"] == 3.0 * (100.0 / 50.0)
+
+    # Non-positive prices are filtered with clean index reset before signal/fill alignment.
+    with_bad = pd.DataFrame({"price": [-1.0, 100.0, 50.0, 100.0], "level": ["RARE", "RARE", "NEUTRAL", "STRONG"]})
+    assert simulate_smart_dca(with_bad, freq_days=2) == dca1

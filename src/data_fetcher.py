@@ -695,13 +695,15 @@ async def get_history_data(
             return None
         df.set_index("日期", inplace=True)
         df.attrs["technical_history_days"] = days
+        fetched_now = datetime.now(SHANGHAI_TZ)
+        df.attrs["fetched_at"] = fetched_now.isoformat()
         if source == "sina" and asset_code.startswith(ETF_PREFIXES):
             logger.info(f"ETF({asset_code}) 使用新浪历史数据，仅能提供不复权数据。")
             df.attrs["price_basis"] = "unadjusted_fallback"
-            df.attrs["price_basis_asof"] = datetime.now(SHANGHAI_TZ).date().isoformat()
+            df.attrs["price_basis_asof"] = fetched_now.date().isoformat()
         else:
             df.attrs["price_basis"] = price_adjust
-            df.attrs["price_basis_asof"] = datetime.now(SHANGHAI_TZ).date().isoformat()
+            df.attrs["price_basis_asof"] = fetched_now.date().isoformat()
         return df
     except Exception as exc:
         if ENABLE_AKSHARE_PROXY_PATCH:

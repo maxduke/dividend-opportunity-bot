@@ -583,13 +583,13 @@ def simulate_smart_dca(
     freq_days: int = 21,
     weights: Optional[dict[str, float]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Simulate periodic Smart DCA (tier-weighted by opportunity level) vs Fixed DCA."""
+    """Simulate periodic Smart DCA filling at the next session after signal generation."""
     if result is None or result.empty or "price" not in result.columns or "level" not in result.columns:
         return None
     if freq_days < 1:
         raise ValueError("freq_days must be >= 1")
-    clean = result.dropna(subset=["price", "level"]).reset_index(drop=True)
-    clean = clean[clean["price"] > 0]
+    clean = result.dropna(subset=["price", "level"]).copy()
+    clean = clean[clean["price"] > 0].reset_index(drop=True)
     if len(clean) < 2:
         return None
 
@@ -605,13 +605,14 @@ def simulate_smart_dca(
     smart_peak = 0.0
     smart_max_dd = 0.0
 
-    for idx, row in clean.iterrows():
-        price = float(row["price"])
-        if idx % freq_days == 0:
+    for idx in range(len(clean)):
+        price = float(clean.iloc[idx]["price"])
+        if idx > 0 and (idx - 1) % freq_days == 0:
+            signal_level = str(clean.iloc[idx - 1]["level"])
             contributions += 1
             fixed_invested += 1.0
             fixed_shares += 1.0 / price
-            w = float(tier_weights.get(str(row["level"]), 1.0))
+            w = float(tier_weights.get(signal_level, 1.0))
             smart_invested += w
             smart_shares += w / price
 
@@ -774,41 +775,174 @@ def fetch_cn10y_history_range(start_date: date, end_date: date) -> list[dict[str
     return rows
 
 
-def fetch_danjuan_research_history(dj_code: str) -> list[dict[str, Any]]:
-    """Fetch free 5Y weekly PE/PB from Danjuan and approximate DY for research replay."""
-    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
-    detail = requests.get(f"https://danjuanfunds.com/djapi/index_eva/detail/{dj_code}", headers=headers, timeout=10).json()
-    pe_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pe_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
-    pb_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pb_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
+def _danjuan_row_date(row: Mapping[str, Any]) -> Optional[date]:
+    ts = row.get("ts")
+    if ts is not None:
+        try:
+            return pd.to_datetime(ts, unit="ms", utc=True).tz_convert(SHANGHAI_TZ).date()
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return _as_date(row.get("date"))
 
+
+def _danjuan_row_dy_pct(row: Mapping[str, Any]) -> Optional[float]:
+    explicit_pct = _number(row.get("dividend_yield"))
+    if explicit_pct is not None and explicit_pct >= 0:
+        return explicit_pct
+    raw_yield = _number(row.get("yeild") if "yeild" in row else row.get("yield"))
+    if raw_yield is None or raw_yield < 0:
+        return None
+    return raw_yield * 100.0 if ("yeild" in row or raw_yield < 1.0) else raw_yield
+
+
+def build_danjuan_research_history(
+    dj_code: str,
+    detail: Mapping[str, Any],
+    pe_hist: Mapping[str, Any],
+    pb_hist: Mapping[str, Any],
+    dy_hist: Optional[Mapping[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """Build point-in-time Danjuan valuation rows without back-projecting current DY."""
     d_data = detail.get("data") or {}
     curr_pe = _number(d_data.get("pe"))
+    curr_pb = _number(d_data.get("pb"))
     curr_dy = _number(d_data.get("yeild"))
-    implied_eps_payout = (curr_pe * (curr_dy * 100.0)) if (curr_pe and curr_dy is not None) else None
+    detail_dy = (curr_dy * 100.0) if (curr_dy is not None and curr_dy >= 0) else None
+    detail_date = _danjuan_row_date(d_data)
+    benchmark_name = d_data.get("name") or dj_code
 
-    pe_rows = pe_hist.get("data", {}).get("index_eva_pe_growths", [])
-    pb_rows = pb_hist.get("data", {}).get("index_eva_pb_growths", [])
-    pb_by_ts = {row["ts"]: _number(row.get("pb")) for row in pb_rows}
+    pe_rows = (pe_hist.get("data") or {}).get("index_eva_pe_growths", [])
+    pb_rows = (pb_hist.get("data") or {}).get("index_eva_pb_growths", [])
+    pb_by_ts = {row["ts"]: _number(row.get("pb")) for row in pb_rows if "ts" in row}
+    pb_by_date = {
+        d: _number(row.get("pb"))
+        for row in pb_rows
+        if (d := _danjuan_row_date(row)) is not None
+    }
+
+    dy_by_date: dict[date, float] = {}
+    if isinstance(dy_hist, Mapping):
+        dy_data = dy_hist.get("data")
+        if isinstance(dy_data, Mapping):
+            for key in ("index_eva_yeild_growths", "index_eva_yield_growths", "items", "growths"):
+                items = dy_data.get(key)
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, Mapping):
+                            continue
+                        item_date = _danjuan_row_date(item)
+                        item_dy = _danjuan_row_dy_pct(item)
+                        if item_date is not None and item_dy is not None:
+                            dy_by_date[item_date] = item_dy
 
     records: list[dict[str, Any]] = []
+    seen_dates: set[date] = set()
     for row in pe_rows:
-        ts = row.get("ts")
-        pe_val = _number(row.get("pe"))
-        if ts is None or pe_val is None or pe_val <= 0:
+        if not isinstance(row, Mapping):
             continue
-        row_date = pd.to_datetime(ts, unit="ms", utc=True).tz_convert(SHANGHAI_TZ).date()
-        dy_est = (implied_eps_payout / pe_val) if implied_eps_payout is not None else None
+        pe_val = _number(row.get("pe"))
+        row_date = _danjuan_row_date(row)
+        if row_date is None or pe_val is None or pe_val <= 0:
+            continue
+        ts = row.get("ts")
+        pb_val = pb_by_ts.get(ts) if ts is not None else pb_by_date.get(row_date)
+        dy_val = _danjuan_row_dy_pct(row)
+        if dy_val is None:
+            dy_val = dy_by_date.get(row_date)
+        if dy_val is None and detail_date is not None and row_date == detail_date:
+            dy_val = detail_dy
+        seen_dates.add(row_date)
         records.append(
             {
                 "valuation_date": row_date,
                 "pe2": pe_val,
-                "pb": pb_by_ts.get(ts),
-                "dividend_yield1": dy_est,
-                "dividend_yield2": dy_est,
-                "benchmark_name": d_data.get("name") or dj_code,
+                "pb": pb_val,
+                "dividend_yield1": dy_val,
+                "dividend_yield2": dy_val,
+                "benchmark_name": benchmark_name,
             }
         )
-    return records
+
+    if detail_date is not None and detail_date not in seen_dates and (
+        (curr_pe is not None and curr_pe > 0) or detail_dy is not None
+    ):
+        records.append(
+            {
+                "valuation_date": detail_date,
+                "pe2": curr_pe if (curr_pe is not None and curr_pe > 0) else None,
+                "pb": curr_pb,
+                "dividend_yield1": detail_dy,
+                "dividend_yield2": detail_dy,
+                "benchmark_name": benchmark_name,
+            }
+        )
+
+    return sorted(records, key=lambda rec: rec["valuation_date"])
+
+
+def merge_point_in_time_valuations(
+    research_rows: Iterable[Mapping[str, Any]],
+    local_rows: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine research PE/PB with local point-in-time DY strictly on matching dates."""
+    merged: dict[date, dict[str, Any]] = {}
+    for row in research_rows:
+        row_date = _as_date(_field(row, "valuation_date", "日期", "date"))
+        if row_date is None:
+            continue
+        merged[row_date] = {
+            "valuation_date": row_date,
+            "pe2": _number(_field(row, "pe2", "市盈率2", "pe", "市盈率")),
+            "pb": _number(_field(row, "pb", "市净率")),
+            "dividend_yield1": _number(_field(row, "dividend_yield1", "股息率1")),
+            "dividend_yield2": _number(_field(row, "dividend_yield2", "股息率2", "dividend_yield", "股息率")),
+            "benchmark_name": _field(row, "benchmark_name", "指数名称", "指数中文简称"),
+        }
+
+    for row in local_rows:
+        row_date = _as_date(_field(row, "valuation_date", "日期", "date"))
+        if row_date is None:
+            continue
+        dy1 = _number(_field(row, "dividend_yield1", "股息率1"))
+        dy2 = _number(_field(row, "dividend_yield2", "股息率2", "dividend_yield", "股息率"))
+        pe2 = _number(_field(row, "pe2", "市盈率2", "pe", "市盈率"))
+        pb = _number(_field(row, "pb", "市净率"))
+        name = _field(row, "benchmark_name", "指数名称", "指数中文简称")
+        existing = merged.get(row_date)
+        if existing is None:
+            if dy1 is not None or dy2 is not None:
+                merged[row_date] = {
+                    "valuation_date": row_date,
+                    "pe2": pe2,
+                    "pb": pb,
+                    "dividend_yield1": dy1 if dy1 is not None else dy2,
+                    "dividend_yield2": dy2 if dy2 is not None else dy1,
+                    "benchmark_name": name,
+                }
+        else:
+            if dy2 is not None:
+                existing["dividend_yield2"] = dy2
+            if dy1 is not None:
+                existing["dividend_yield1"] = dy1
+            elif dy2 is not None and existing["dividend_yield1"] is None:
+                existing["dividend_yield1"] = dy2
+            if existing["pe2"] is None and pe2 is not None:
+                existing["pe2"] = pe2
+            if existing["pb"] is None and pb is not None:
+                existing["pb"] = pb
+            if existing["benchmark_name"] is None and name is not None:
+                existing["benchmark_name"] = name
+
+    return [merged[d] for d in sorted(merged)]
+
+
+def fetch_danjuan_research_history(dj_code: str) -> list[dict[str, Any]]:
+    """Fetch free 5Y weekly PE/PB from Danjuan using only point-in-time observations."""
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+    detail = requests.get(f"https://danjuanfunds.com/djapi/index_eva/detail/{dj_code}", headers=headers, timeout=10).json()
+    pe_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pe_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
+    pb_hist = requests.get(f"https://danjuanfunds.com/djapi/index_eva/pb_history/{dj_code}?day=5y", headers=headers, timeout=10).json()
+    return build_danjuan_research_history(dj_code, detail, pe_hist, pb_hist)
 
 
 def _parse_cli_date(value: str) -> date:
@@ -963,7 +1097,7 @@ def print_report(result: pd.DataFrame, price_adjust: str = "hfq") -> None:
 
     dca = simulate_smart_dca(result)
     if dca is not None:
-        print("\nSmart DCA vs Fixed DCA (every 21 trading days):")
+        print("\nSmart DCA vs Fixed DCA (every 21 trading days, next-session fill):")
         print(
             f"Contributions={dca['contributions']} | "
             f"Fixed Return={dca['fixed_return_pct']:.2f}% (AvgCost={dca['fixed_avg_cost']:.4f}, MaxDD={dca['fixed_max_dd_pct']:.2f}%) | "
@@ -1012,7 +1146,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         if args.danjuan_code:
             valuation_rows = fetch_danjuan_research_history(args.danjuan_code)
-            print(f"Research mode: loaded {len(valuation_rows)} Danjuan rows for {args.danjuan_code} (DY estimated via PE*payout)")
+            db_path = Path(args.db).expanduser()
+            if db_path.is_file():
+                local_vals, _ = load_local_history(args.db, args.benchmark)
+                if local_vals:
+                    valuation_rows = merge_point_in_time_valuations(valuation_rows, local_vals)
+            dy_count = sum(
+                1 for row in valuation_rows
+                if _number(row.get("dividend_yield2")) is not None
+            )
+            print(
+                f"Research mode: loaded {len(valuation_rows)} Danjuan rows for {args.danjuan_code} "
+                f"(point-in-time historical valuation, {dy_count} DY rows)"
+            )
+            if dy_count <= 1:
+                print(
+                    "NOTE: Danjuan public API only provides historical PE/PB; "
+                    "import point-in-time historical DY via scripts/import_valuation_csv.py."
+                )
             if valuation_rows:
                 first_d = min(r["valuation_date"] for r in valuation_rows)
                 last_d = max(r["valuation_date"] for r in valuation_rows)

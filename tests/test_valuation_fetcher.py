@@ -544,3 +544,115 @@ def test_replace_etf_holdings_is_atomic(monkeypatch, tmp_path):
     cached = valuation_fetcher.get_cached_etf_holdings("515180")
     assert len(cached) == 1
     assert cached[0]["stock_code"] == "601088"
+
+
+def test_weighted_valuation_aligns_same_date_and_enforces_per_metric_weights():
+    from datetime import date
+    from src.valuation_fetcher import compute_weighted_valuation
+
+    # Case 1: 3 small stocks on 2026-12-01 (total weight 25%), 2 large stocks on 2026-12-02 (weight 60%),
+    # 1 suspended stock on 2026-11-20 (weight 10%), 1 undated quote (weight 5%).
+    # Must pick 2026-12-02 by effective DY weight (60%), NOT 2026-12-01 by stock count (3 > 2),
+    # and compute DY/PE/PB strictly from 2026-12-02 constituents.
+    holdings = [
+        {"stock_code": "600001", "weight": 8.0},
+        {"stock_code": "600002", "weight": 8.0},
+        {"stock_code": "600003", "weight": 9.0},
+        {"stock_code": "601088", "weight": 40.0},
+        {"stock_code": "000651", "weight": 20.0},
+        {"stock_code": "600004", "weight": 10.0},
+        {"stock_code": "600005", "weight": 5.0},
+    ]
+    quotes = {
+        "sh600001": {"date": date(2026, 12, 1), "dy_ttm": 1.0, "pe_ttm": 5.0, "pb": 0.5},
+        "sh600002": {"date": date(2026, 12, 1), "dy_ttm": 1.0, "pe_ttm": 5.0, "pb": 0.5},
+        "sh600003": {"date": date(2026, 12, 1), "dy_ttm": 1.0, "pe_ttm": 5.0, "pb": 0.5},
+        "sh601088": {"date": date(2026, 12, 2), "dy_ttm": 4.0, "pe_ttm": 20.0, "pb": 2.0},
+        "sz000651": {"date": date(2026, 12, 2), "dy_ttm": 7.0, "pe_ttm": 10.0, "pb": 1.0},
+        "sh600004": {"date": date(2026, 11, 20), "dy_ttm": 15.0, "pe_ttm": 3.0, "pb": 0.3},
+        "sh600005": {"date": None, "dy_ttm": 12.0, "pe_ttm": 4.0, "pb": 0.4},
+    }
+    frame = compute_weighted_valuation(holdings, quotes, "SPCLLHCP", "标普红利低波50")
+    assert frame is not None
+    row = frame.iloc[0]
+    assert row["日期"] == date(2026, 12, 2)
+    # Only 601088 (40) and 000651 (20) on 2026-12-02: DY = (40*4 + 20*7)/60 = 5.0
+    assert row["股息率2"] == 5.0
+    # Harmonic PE = 60 / (40/20 + 20/10) = 60 / 4 = 15.0
+    assert row["市盈率2"] == 15.0
+    # Harmonic PB = 60 / (40/2 + 20/1) = 60 / 40 = 1.5
+    assert row["pb"] == 1.5
+
+    # Case 2: Total DY weight across two dates is 70% (>=50%), but neither date alone reaches 50% -> None.
+    split_holdings = [
+        {"stock_code": "601088", "weight": 35.0},
+        {"stock_code": "000651", "weight": 35.0},
+    ]
+    split_quotes = {
+        "sh601088": {"date": date(2026, 12, 1), "dy_ttm": 4.0, "pe_ttm": 10.0, "pb": 1.0},
+        "sz000651": {"date": date(2026, 12, 2), "dy_ttm": 6.0, "pe_ttm": 12.0, "pb": 1.2},
+    }
+    assert compute_weighted_valuation(split_holdings, split_quotes, "SPCLLHCP", "标普红利低波50") is None
+
+    # Case 3: On chosen date, DY weight >= 50% (60%) but PE/PB valid weight < 50% (40%) -> PE/PB are None.
+    partial_metric_quotes = {
+        "sh601088": {"date": date(2026, 12, 2), "dy_ttm": 4.0, "pe_ttm": 20.0, "pb": 2.0},
+        "sz000651": {"date": date(2026, 12, 2), "dy_ttm": 7.0, "pe_ttm": -5.0, "pb": None},
+    }
+    partial_frame = compute_weighted_valuation(
+        [{"stock_code": "601088", "weight": 40.0}, {"stock_code": "000651", "weight": 20.0}],
+        partial_metric_quotes,
+        "SPCLLHCP",
+        "标普红利低波50",
+    )
+    assert partial_frame is not None
+    assert partial_frame.iloc[0]["股息率2"] == 5.0
+    assert pd.isna(partial_frame.iloc[0]["市盈率2"])
+    assert pd.isna(partial_frame.iloc[0]["pb"])
+
+
+def test_csi_pb_enrichment_requires_exact_date_match_and_preserves_existing_pb(monkeypatch):
+    import asyncio
+    from datetime import date
+    from unittest.mock import AsyncMock
+    from src import valuation_fetcher
+
+    # CSI latest row is 2026-11-27, while ETF quote date is 2026-11-30 (3 days later).
+    # Must NOT stamp 2026-11-30 PB onto 2026-11-27.
+    csi_df = pd.DataFrame(
+        {
+            "日期": [date(2026, 11, 26), date(2026, 11, 27)],
+            "benchmark_name": ["中证红利", "中证红利"],
+            "市盈率1": [9.4, 9.5],
+            "市盈率2": [10.0, 10.1],
+            "pb": [None, None],
+            "股息率1": [4.5, 4.4],
+            "股息率2": [4.2, 4.15],
+        }
+    )
+    etf_df = pd.DataFrame({"日期": [date(2026, 11, 30)], "pb": [0.9226]})
+
+    monkeypatch.setattr(valuation_fetcher, "fetch_csi_valuation", AsyncMock(return_value=csi_df))
+    monkeypatch.setattr(valuation_fetcher, "fetch_etf_holdings_valuation", AsyncMock(return_value=etf_df))
+
+    frame, source = asyncio.run(valuation_fetcher.fetch_benchmark_valuation("000922"))
+    assert source == "csindex"
+    assert pd.isna(frame.iloc[0]["pb"])
+    assert pd.isna(frame.iloc[1]["pb"])
+
+    # Exact date match fills only missing PB and preserves existing PB.
+    csi_exact = pd.DataFrame(
+        {
+            "日期": [date(2026, 11, 27), date(2026, 11, 30)],
+            "benchmark_name": ["中证红利", "中证红利"],
+            "市盈率1": [9.4, 9.5],
+            "市盈率2": [10.0, 10.1],
+            "pb": [0.89, None],
+            "股息率1": [4.5, 4.4],
+            "股息率2": [4.2, 4.15],
+        }
+    )
+    monkeypatch.setattr(valuation_fetcher, "fetch_csi_valuation", AsyncMock(return_value=csi_exact))
+    frame2, _ = asyncio.run(valuation_fetcher.fetch_benchmark_valuation("000922"))
+    assert frame2.iloc[0]["pb"] == 0.89
+    assert frame2.iloc[1]["pb"] == 0.9226

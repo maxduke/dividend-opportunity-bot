@@ -130,13 +130,48 @@ def test_existing_opportunity_rule_baseline_is_migrated_once(monkeypatch, tmp_pa
     row = database.db_execute("SELECT * FROM opportunity_rules WHERE id = 1", fetchone=True)
     assert (row["last_score"], row["last_level"]) == (65, "MODERATE")
     assert (row["last_monitor_score"], row["last_monitor_level"]) == (65, "MODERATE")
+    assert row["last_monitor_model"] is None
     assert row["last_observed_at"] is None
 
     database.db_execute("UPDATE opportunity_rules SET last_score = 75, last_level = 'STRONG' WHERE id = 1")
     database.db_init()
     row = database.db_execute("SELECT * FROM opportunity_rules WHERE id = 1", fetchone=True)
     assert (row["last_monitor_score"], row["last_monitor_level"]) == (65, "MODERATE")
+    assert row["last_monitor_model"] is None
     assert (row["last_score"], row["last_level"]) == (75, "STRONG")
+    _close_database(database)
+
+
+def test_pre_v2_opportunity_rule_with_monitor_columns_migrates_null_monitor_model(monkeypatch, tmp_path):
+    from src import database
+
+    db_file = tmp_path / "pre-v2-opportunity.db"
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("""CREATE TABLE opportunity_rules (
+            id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, asset_code TEXT NOT NULL,
+            asset_name TEXT, pricing_asset_code TEXT, benchmark_code TEXT NOT NULL,
+            benchmark_name TEXT, min_score REAL NOT NULL, is_active INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 0, last_score REAL, last_level TEXT,
+            last_observed_at TEXT, last_monitor_score REAL, last_monitor_level TEXT,
+            last_alert_score REAL, last_alert_level TEXT, last_alert_at TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )""")
+        conn.execute("""INSERT INTO opportunity_rules
+            VALUES (1, 9, '515180', '中证红利ETF', NULL, '000922', '中证红利',
+                    60, 1, 0, 52, 'WATCH', '2026-11-30T14:50:00+08:00', 52, 'WATCH',
+                    NULL, NULL, NULL, '2026-08-24', '2026-11-30')""")
+
+    _close_database(database)
+    monkeypatch.setattr(database, "DB_FILE", str(db_file))
+    database.db_init()
+    row = database.db_execute("SELECT * FROM opportunity_rules WHERE id = 1", fetchone=True)
+    assert (row["last_monitor_score"], row["last_monitor_level"]) == (52, "WATCH")
+    assert row["last_monitor_model"] is None
+
+    # Idempotent re-init keeps NULL until the first valid intraday v2 evaluation resets it.
+    database.db_init()
+    row = database.db_execute("SELECT * FROM opportunity_rules WHERE id = 1", fetchone=True)
+    assert row["last_monitor_model"] is None
     _close_database(database)
 
 

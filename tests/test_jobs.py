@@ -408,7 +408,7 @@ def test_monitor_uses_persisted_daily_high_for_upgrade_deduplication(monkeypatch
         total_score=77, level='STRONG', technical_price_basis='qfq_realtime')
     rule = dict(id=1, user_id=9, asset_code='510300', min_score=60,
         last_score=69, last_level='MODERATE', last_alert_level='MODERATE',
-        last_monitor_score=69, last_monitor_level='MODERATE',
+        last_monitor_score=69, last_monitor_level='MODERATE', last_monitor_model='v2',
         last_alert_at='2026-08-24T11:00:00+08:00')
     monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(return_value=snapshot))
     send = AsyncMock(return_value=True)
@@ -585,7 +585,8 @@ def test_sent_alert_still_records_audit_when_rule_edited_mid_delivery(monkeypatc
     rule = dict(
         id=1, user_id=9, asset_code="510300", min_score=60,
         last_score=55, last_level="WATCH", last_monitor_score=55,
-        last_monitor_level="WATCH", last_alert_at=None, last_alert_level=None,
+        last_monitor_level="WATCH", last_monitor_model="v2",
+        last_alert_at=None, last_alert_level=None,
     )
     # Current before and after evaluation, then edited during send_message.
     current_states = iter([True, True, False])
@@ -710,17 +711,17 @@ def test_daily_briefing_orders_priority_overview_and_shows_dca_and_risk(monkeypa
             1, "515180", "中证红利ETF", "000922", "中证红利", now.isoformat(),
             valuation_score=8, ma200_deviation=0.14, crowding_ratio=1.72, crowding_level="OVERHEATED",
             total_score=16, level="NEUTRAL", scoring_model="v2", scoring_mode="PERCENTILE",
-            technical_price_basis="qfq_realtime",
+            data_quality="OK", technical_price_basis="qfq_realtime",
         ),
         2: OpportunitySnapshot(
             2, "008163", "南方标普红利低波50ETF联接A", "SPCLLHCP", "标普红利低波50", now.isoformat(),
             valuation_score=32, total_score=68, level="MODERATE", scoring_model="v2",
-            scoring_mode="PERCENTILE", technical_price_basis="qfq_realtime", pricing_asset_code="515450",
+            scoring_mode="PERCENTILE", data_quality="OK", technical_price_basis="qfq_realtime", pricing_asset_code="515450",
         ),
         3: OpportunitySnapshot(
             3, "515100", "红利低波100ETF", "930955", "红利低波100", now.isoformat(),
             valuation_score=24, total_score=50, level="WATCH", scoring_model="v2",
-            scoring_mode="PERCENTILE", technical_price_basis="qfq_realtime",
+            scoring_mode="PERCENTILE", data_quality="OK", technical_price_basis="qfq_realtime",
         ),
     }
 

@@ -372,10 +372,26 @@ def calculate_relative_strength_60d(
     return float(result) if math.isfinite(result) else None
 
 
+VALID_ADVICE_DATA_QUALITIES = frozenset({"OK", "INSUFFICIENT_VALUATION_HISTORY"})
+
+
+def _advice_data_is_degraded(
+    scoring_mode: str,
+    technical_price_basis: str,
+    data_quality: Optional[str] = "OK",
+) -> bool:
+    if scoring_mode == "NONE" or technical_price_basis == "unavailable":
+        return True
+    if data_quality is not None and data_quality not in VALID_ADVICE_DATA_QUALITIES:
+        return True
+    return False
+
+
 def assess_high_risk_warning(
     *,
     scoring_mode: str = "PERCENTILE",
     technical_price_basis: str = "qfq_realtime",
+    data_quality: Optional[str] = "OK",
     valuation_score: Optional[float] = None,
     dividend_yield_percentile: Optional[float] = None,
     ma200_deviation: Optional[float] = None,
@@ -383,7 +399,7 @@ def assess_high_risk_warning(
     total_score: Optional[float] = None,
 ) -> Optional[str]:
     """Identify stretched high-valuation or high-crowding zones (no sell scoring)."""
-    if scoring_mode == "NONE" or technical_price_basis == "unavailable":
+    if _advice_data_is_degraded(scoring_mode, technical_price_basis, data_quality):
         return None
     val_s = _finite_float(valuation_score)
     dy_pct = _finite_float(dividend_yield_percentile)
@@ -410,10 +426,11 @@ def recommend_dca_action(
     *,
     scoring_mode: str = "PERCENTILE",
     technical_price_basis: str = "qfq_realtime",
+    data_quality: Optional[str] = "OK",
     risk_warning: Optional[str] = None,
 ) -> str:
     """Map opportunity level and high-risk status to a concise DCA sizing hint."""
-    if scoring_mode == "NONE" or technical_price_basis == "unavailable":
+    if _advice_data_is_degraded(scoring_mode, technical_price_basis, data_quality):
         return "数据降级/暂不建议"
     if risk_warning == "OVERHEATED_HIGH":
         return "暂停定投/评估止盈"

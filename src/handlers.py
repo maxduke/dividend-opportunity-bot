@@ -41,6 +41,7 @@ from .config import (
     PROXY_STATE_LABELS,
     REQUEST_INTERVAL_SECONDS,
     RSI_PERIOD,
+    SCORING_MODEL,
     STOCK_PREFIXES,
 )
 from .data_fetcher import (
@@ -57,6 +58,7 @@ from .database import (
 from .opportunity import (
     evaluate_opportunity,
     save_opportunity_snapshot,
+    snapshot_is_valid_monitor_baseline,
 )
 from .presets import AssetPreset, get_asset_preset
 from .proxy_health import (
@@ -444,14 +446,22 @@ async def _add_opportunity_rule(update, context, args, work=None):
         elif not is_whitelisted(update.effective_user.id):
             raise AccessRevoked
         now = datetime.now(SHANGHAI_TZ).isoformat()
+        valid_baseline = snapshot_is_valid_monitor_baseline(snapshot)
+        monitor_score = snapshot.total_score if valid_baseline else None
+        monitor_level = snapshot.level if valid_baseline else None
+        monitor_model = (
+            str(getattr(snapshot, "scoring_model", None) or SCORING_MODEL).strip().lower()
+            if valid_baseline
+            else None
+        )
         try:
             created_rule_id = db_execute(
                 """
                 INSERT INTO opportunity_rules (
                     user_id, asset_code, asset_name, pricing_asset_code, benchmark_code, benchmark_name,
                     min_score, last_score, last_level, last_observed_at,
-                    last_monitor_score, last_monitor_level, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    last_monitor_score, last_monitor_level, last_monitor_model, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     update.effective_user.id,
@@ -464,8 +474,9 @@ async def _add_opportunity_rule(update, context, args, work=None):
                     snapshot.total_score,
                     snapshot.level,
                     snapshot.snapshot_at,
-                    snapshot.total_score,
-                    snapshot.level,
+                    monitor_score,
+                    monitor_level,
+                    monitor_model,
                     now,
                     now,
                 ),
@@ -630,11 +641,20 @@ async def set_rule_active(rule, user_id, context, active, work=None):
         if not rule_is_current(rule):
             return False
         save_opportunity_snapshot(snapshot, critical=True)
+        valid_baseline = snapshot_is_valid_monitor_baseline(snapshot)
+        monitor_score = snapshot.total_score if valid_baseline else None
+        monitor_level = snapshot.level if valid_baseline else None
+        monitor_model = (
+            str(getattr(snapshot, "scoring_model", None) or SCORING_MODEL).strip().lower()
+            if valid_baseline
+            else None
+        )
         db_execute(
             """
             UPDATE opportunity_rules
             SET is_active = 1, revision = revision + 1, last_score = ?, last_level = ?,
                 last_observed_at = ?, last_monitor_score = ?, last_monitor_level = ?,
+                last_monitor_model = ?,
                 last_alert_score = NULL, last_alert_level = NULL, last_alert_at = NULL,
                 updated_at = ?
             WHERE id = ? AND user_id = ?
@@ -643,8 +663,9 @@ async def set_rule_active(rule, user_id, context, active, work=None):
                 snapshot.total_score,
                 snapshot.level,
                 snapshot.snapshot_at,
-                snapshot.total_score,
-                snapshot.level,
+                monitor_score,
+                monitor_level,
+                monitor_model,
                 datetime.now(SHANGHAI_TZ).isoformat(),
                 rule["id"],
                 user_id,

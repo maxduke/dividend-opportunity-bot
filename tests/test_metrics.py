@@ -184,6 +184,42 @@ def test_high_risk_warning_and_dca_recommendation():
     assert recommend_dca_action("MODERATE", scoring_mode="NONE") == "数据降级/暂不建议"
     assert recommend_dca_action("NEUTRAL", technical_price_basis="unavailable") == "数据降级/暂不建议"
 
+    # Data quality gating: stale valuation, missing bond yield, missing valuation, insufficient technicals, degraded
+    for bad_quality in (
+        "STALE_VALUATION",
+        "BOND_YIELD_UNAVAILABLE",
+        "VALUATION_UNAVAILABLE",
+        "INSUFFICIENT_TECHNICAL_HISTORY",
+        "DEGRADED",
+    ):
+        assert (
+            assess_high_risk_warning(
+                data_quality=bad_quality,
+                valuation_score=6.0,
+                dividend_yield_percentile=0.05,
+                ma200_deviation=0.18,
+                crowding_ratio=1.90,
+                total_score=10.0,
+            )
+            is None
+        )
+        assert recommend_dca_action("NEUTRAL", data_quality=bad_quality) == "数据降级/暂不建议"
+        assert recommend_dca_action("STRONG", data_quality=bad_quality) == "数据降级/暂不建议"
+
+    # Cold-start INSUFFICIENT_VALUATION_HISTORY (fresh valuation & bond & full technicals) keeps advice active
+    assert (
+        assess_high_risk_warning(
+            scoring_mode="ABSOLUTE_FALLBACK",
+            data_quality="INSUFFICIENT_VALUATION_HISTORY",
+            valuation_score=6.0,
+            ma200_deviation=0.18,
+            crowding_ratio=1.90,
+            total_score=10.0,
+        )
+        == "OVERHEATED_HIGH"
+    )
+    assert recommend_dca_action("MODERATE", scoring_mode="ABSOLUTE_FALLBACK", data_quality="INSUFFICIENT_VALUATION_HISTORY") == "1.5x"
+
     # Normal Smart DCA sizing hints
     assert recommend_dca_action("NEUTRAL") == "0.5x/观望"
     assert recommend_dca_action("WATCH") == "1x"

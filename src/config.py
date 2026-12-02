@@ -252,7 +252,8 @@ def validate_config():
         errors.append(f"OPPORTUNITY_ALERT_THRESHOLD 必须在 0 到 100 之间，当前值: {OPPORTUNITY_ALERT_THRESHOLD}")
     if not 0 <= MIN_VALUATION_SCORE_FOR_OPPORTUNITY <= 45:
         errors.append(
-            "MIN_VALUATION_SCORE_FOR_OPPORTUNITY 必须在 0 到 45 之间，"
+            "MIN_VALUATION_SCORE_FOR_OPPORTUNITY 必须在 0 到 45 之间"
+            "（6 因子模型估值满分为 45；若沿用旧版 46–50 配置，请下调至 <= 45 或改用默认值 18），"
             f"当前值: {MIN_VALUATION_SCORE_FOR_OPPORTUNITY}"
         )
     if OPPORTUNITY_ALERT_COOLDOWN_MINUTES < 0:

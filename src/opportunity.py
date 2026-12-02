@@ -6,7 +6,7 @@ import html
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -31,6 +31,7 @@ from .config import (
     VALUATION_SOURCE_LABELS,
     VALUATION_STALE_MAX_TRADING_DAYS,
     SCORING_MODE_LABELS,
+    SCORING_MODEL,
 )
 from .data_fetcher import (
     RealtimeQuote,
@@ -46,6 +47,7 @@ from .database import db_execute
 from .market import ensure_trade_days_loaded, trading_sessions_elapsed
 from .presets import resolve_pricing_asset_code
 from .metrics import (
+    VALID_ADVICE_DATA_QUALITIES,
     assess_high_risk_warning,
     calculate_52w_drawdown,
     calculate_52w_high,
@@ -221,6 +223,41 @@ def compute_score_attribution(
     return delta, summary
 
 
+def _completed_turnover_amounts(hist_df: pd.DataFrame, now: datetime) -> Optional[pd.Series]:
+    """Return turnover amounts strictly from completed trading sessions."""
+    if hist_df is None or hist_df.empty:
+        return None
+    amount_col = next((col for col in ("成交额", "amount") if col in hist_df.columns), None)
+    if amount_col is None:
+        return None
+
+    current = now.astimezone(SHANGHAI_TZ) if now.tzinfo else now.replace(tzinfo=SHANGHAI_TZ)
+    today = current.date()
+    fetched_at = _parse_datetime(hist_df.attrs.get("fetched_at"))
+    today_closed = current.time() >= time(15, 0) and not (
+        fetched_at is not None and fetched_at.date() == today and fetched_at.time() < time(15, 0)
+    )
+
+    parsed_dates = pd.to_datetime(hist_df.index, errors="coerce")
+    if getattr(parsed_dates, "tz", None) is not None:
+        parsed_dates = parsed_dates.tz_convert(SHANGHAI_TZ)
+    amounts = pd.to_numeric(hist_df[amount_col], errors="coerce")
+    frame = pd.DataFrame(
+        {
+            "date": [ts.date() if pd.notna(ts) else None for ts in parsed_dates],
+            "amount": amounts.values,
+        }
+    ).dropna(subset=["date", "amount"])
+    frame = frame[frame["amount"] > 0]
+    if frame.empty:
+        return None
+    frame = frame[frame["date"] <= today] if today_closed else frame[frame["date"] < today]
+    if frame.empty:
+        return None
+    frame = frame.drop_duplicates("date", keep="last").sort_values("date")
+    return frame["amount"]
+
+
 def _display_label(labels: dict[str, str], value: str | None) -> str:
     return labels.get(value, value) if value else '暂无'
 
@@ -373,9 +410,9 @@ async def evaluate_opportunity(
     crowding_ratio = None
     crowding_level = None
     if technical_basis_available and hist_df is not None and not hist_df.empty:
-        amount_col = next((col for col in ("成交额", "amount") if col in hist_df.columns), None)
-        if amount_col is not None:
-            crowding_ratio = calculate_crowding_ratio(hist_df[amount_col])
+        completed_amounts = _completed_turnover_amounts(hist_df, now)
+        if completed_amounts is not None:
+            crowding_ratio = calculate_crowding_ratio(completed_amounts)
             crowding_level = classify_crowding_level(crowding_ratio)
 
     relative_strength_60d = None
@@ -652,11 +689,26 @@ def latest_opportunity_snapshot(rule_id: int):
     )
 
 
+def _normalized_model(value: Optional[str], default: str = "") -> str:
+    text = str(value or "").strip().lower()
+    return text or default
+
+
+def snapshot_is_valid_monitor_baseline(snapshot) -> bool:
+    basis = getattr(snapshot, "technical_price_basis", None)
+    quality = getattr(snapshot, "data_quality", None)
+    return basis != "unavailable" and quality != "VALUATION_UNAVAILABLE"
+
+
 def snapshot_should_persist(rule_id: int, snapshot: OpportunitySnapshot, alert_sent: bool = False) -> bool:
     if alert_sent:
         return True
     previous = latest_opportunity_snapshot(rule_id)
     if previous is None:
+        return True
+    if _normalized_model(_row_value(previous, "scoring_model"), "v1") != _normalized_model(
+        snapshot.scoring_model, SCORING_MODEL
+    ):
         return True
     if previous["level"] != snapshot.level:
         return True
@@ -748,17 +800,28 @@ def record_rule_evaluation(
     *,
     monitor: bool = False,
 ) -> None:
-    """Record the latest display result; only monitor runs advance the alert baseline.
+    """Record the latest display result; only valid monitor runs advance the alert baseline.
 
     The observation timestamp guards against a slow, older manual or briefing
     evaluation overwriting a newer result shown on the rule card.
     """
     observed_at = snapshot.snapshot_at
     display_is_newer = "last_observed_at IS NULL OR last_observed_at <= ?"
+    advance_monitor = monitor and snapshot_is_valid_monitor_baseline(snapshot)
     monitor_columns = (
-        "last_monitor_score = ?, last_monitor_level = ?, " if monitor else ""
+        "last_monitor_score = ?, last_monitor_level = ?, last_monitor_model = ?, "
+        if advance_monitor
+        else ""
     )
-    monitor_params = (snapshot.total_score, snapshot.level) if monitor else ()
+    monitor_params = (
+        (
+            snapshot.total_score,
+            snapshot.level,
+            _normalized_model(getattr(snapshot, "scoring_model", None), SCORING_MODEL),
+        )
+        if advance_monitor
+        else ()
+    )
     db_execute(
         f"""UPDATE opportunity_rules SET {monitor_columns}
             last_score = CASE WHEN {display_is_newer} THEN ? ELSE last_score END,
@@ -807,10 +870,18 @@ def should_send_opportunity_alert(
     now = now or _now()
     if snapshot.technical_price_basis == "unavailable":
         return False, "technical-data-unavailable"
+    if snapshot.data_quality == "VALUATION_UNAVAILABLE":
+        return False, "valuation-unavailable"
     threshold = float(rule["min_score"])
     previous_score = _float_or_none(rule["last_monitor_score"])
     previous_level = rule["last_monitor_level"]
-    if previous_score is None or snapshot.total_score < threshold:
+    previous_model = _normalized_model(_row_value(rule, "last_monitor_model"))
+    current_model = _normalized_model(getattr(snapshot, "scoring_model", None), SCORING_MODEL)
+    if previous_score is None:
+        return False, "below-threshold-or-no-baseline"
+    if previous_model != current_model:
+        return False, "model-baseline-reset"
+    if snapshot.total_score < threshold:
         return False, "below-threshold-or-no-baseline"
     crossed_threshold = previous_score < threshold <= snapshot.total_score
     upgraded = is_level_upgrade(previous_level, snapshot.level) and snapshot.total_score >= threshold
@@ -845,6 +916,7 @@ def snapshot_risk_warning(snapshot: OpportunitySnapshot) -> Optional[str]:
     return assess_high_risk_warning(
         scoring_mode=snapshot.scoring_mode,
         technical_price_basis=snapshot.technical_price_basis,
+        data_quality=snapshot.data_quality,
         valuation_score=snapshot.valuation_score,
         dividend_yield_percentile=snapshot.dividend_yield_percentile,
         ma200_deviation=snapshot.ma200_deviation,
@@ -858,6 +930,7 @@ def snapshot_dca_action(snapshot: OpportunitySnapshot) -> str:
         snapshot.level,
         scoring_mode=snapshot.scoring_mode,
         technical_price_basis=snapshot.technical_price_basis,
+        data_quality=snapshot.data_quality,
         risk_warning=snapshot_risk_warning(snapshot),
     )
 
@@ -869,7 +942,11 @@ def sort_briefing_rules(user_rules, snapshots: dict) -> list:
         rule_id = int(rule["id"])
         if snap is None:
             return (2, 0.0, rule_id)
-        degraded = snap.technical_price_basis == "unavailable" or snap.scoring_mode == "NONE"
+        degraded = (
+            snap.technical_price_basis == "unavailable"
+            or snap.scoring_mode == "NONE"
+            or snap.data_quality not in VALID_ADVICE_DATA_QUALITIES
+        )
         return (1 if degraded else 0, -float(snap.total_score or 0.0), rule_id)
 
     return sorted(user_rules, key=sort_key)

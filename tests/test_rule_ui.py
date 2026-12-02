@@ -188,13 +188,14 @@ def test_on_off_buttons_share_baseline_and_are_idempotent(rules_db, monkeypatch)
     rule = rule_ui.owned_rule(9, 1)
     assert rule['is_active'] == 1 and rule['last_score'] == 72
     assert rule['last_monitor_score'] == 72 and rule['last_monitor_level'] == 'MODERATE'
+    assert rule['last_monitor_model'] == 'v2'
     evaluate.assert_awaited_once()
 
 
 def test_manual_query_and_briefing_do_not_consume_intraday_crossing(rules_db, monkeypatch):
     rules_db.execute("""UPDATE opportunity_rules SET min_score=70, last_score=65,
         last_level='MODERATE', last_monitor_score=65, last_monitor_level='MODERATE',
-        last_observed_at='2026-08-24T09:00:00+08:00' WHERE id=1""")
+        last_monitor_model='v2', last_observed_at='2026-08-24T09:00:00+08:00' WHERE id=1""")
     rules_db.execute("UPDATE opportunity_rules SET is_active=0 WHERE id=2")
     rules_db.execute("UPDATE whitelist SET daily_briefing_enabled=1 WHERE user_id=9")
     rules_db.commit()
@@ -241,8 +242,8 @@ def test_manual_query_and_briefing_do_not_consume_intraday_crossing(rules_db, mo
 
 def test_failed_intraday_alert_preserves_baseline_for_retry(rules_db, monkeypatch):
     rules_db.execute("""UPDATE opportunity_rules SET min_score=70, last_score=75,
-        last_level='STRONG', last_monitor_score=65, last_monitor_level='MODERATE'
-        WHERE id=1""")
+        last_level='STRONG', last_monitor_score=65, last_monitor_level='MODERATE',
+        last_monitor_model='v2' WHERE id=1""")
     rules_db.commit()
     intraday = snapshot(score=75)
     intraday.level = 'STRONG'
@@ -259,6 +260,71 @@ def test_failed_intraday_alert_preserves_baseline_for_retry(rules_db, monkeypatc
             assert rule_ui.owned_rule(9, 1)['last_monitor_score'] == 65
     assert send.await_count == 2
     assert rule_ui.owned_rule(9, 1)['last_monitor_score'] == 75
+
+
+def test_intraday_monitor_silently_rebaselines_migrated_rule_then_preserves_alerts(rules_db, monkeypatch):
+    from src.opportunity import snapshot_should_persist
+
+    rules_db.execute("""UPDATE opportunity_rules SET min_score=60, last_score=52,
+        last_level='WATCH', last_monitor_score=52, last_monitor_level='WATCH',
+        last_monitor_model=NULL WHERE id=1""")
+    rules_db.commit()
+
+    # Old snapshot with v1 model and same score/level still triggers snapshot persistence on model change.
+    v1_snap = snapshot(score=78)
+    v1_snap.level = 'STRONG'
+    v1_snap.scoring_model = 'v1'
+    v1_snap.snapshot_at = '2026-08-23T14:50:00+08:00'
+    save_opportunity_snapshot(v1_snap, critical=True)
+    v2_same = snapshot(score=78)
+    v2_same.level = 'STRONG'
+    v2_same.scoring_model = 'v2'
+    assert snapshot_should_persist(1, v2_same) is True
+
+    # 1. Invalid run (missing technicals) must not reset monitor baseline or alert.
+    invalid = snapshot(score=78)
+    invalid.level = 'STRONG'
+    invalid.technical_price_basis = 'unavailable'
+    invalid.snapshot_at = '2026-08-24T10:00:00+08:00'
+
+    # 2. First valid v2 run silently sets new baseline without sending an alert.
+    valid1 = snapshot(score=78)
+    valid1.level = 'STRONG'
+    valid1.technical_price_basis = 'qfq_realtime'
+    valid1.data_quality = 'OK'
+    valid1.snapshot_at = '2026-08-24T10:05:00+08:00'
+
+    # 3. Subsequent upgrade to RARE fails once then succeeds on retry.
+    valid2 = snapshot(score=86)
+    valid2.level = 'RARE'
+    valid2.technical_price_basis = 'qfq_realtime'
+    valid2.data_quality = 'OK'
+    valid2.snapshot_at = '2026-08-24T10:10:00+08:00'
+
+    evals = iter([invalid, valid1, valid2, valid2])
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(side_effect=lambda *a, **kw: next(evals)))
+    send = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(jobs, '_send_opportunity_alert', send)
+    context = SimpleNamespace(bot_data={})
+
+    for ts in (invalid.snapshot_at, valid1.snapshot_at, valid2.snapshot_at, valid2.snapshot_at):
+        row = rule_ui.owned_rule(9, 1)
+        asyncio.run(jobs._evaluate_opportunity_rules(
+            context, [row], {'510301': object()}, {}, datetime.fromisoformat(ts)
+        ))
+        if ts == invalid.snapshot_at:
+            r = rule_ui.owned_rule(9, 1)
+            assert (r['last_monitor_score'], r['last_monitor_model']) == (52, None)
+            assert send.await_count == 0
+        elif ts == valid1.snapshot_at:
+            r = rule_ui.owned_rule(9, 1)
+            assert (r['last_monitor_score'], r['last_monitor_level'], r['last_monitor_model']) == (78, 'STRONG', 'v2')
+            assert send.await_count == 0
+
+    assert send.await_count == 2
+    final_row = rule_ui.owned_rule(9, 1)
+    assert (final_row['last_monitor_score'], final_row['last_monitor_level'], final_row['last_monitor_model']) == (86, 'RARE', 'v2')
+    assert final_row['last_alert_level'] == 'RARE'
 
 
 def test_older_evaluation_cannot_replace_newer_display(rules_db):
