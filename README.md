@@ -17,7 +17,7 @@
 
 - `/start` - 开始使用机器人。
 - `/help` - 获取帮助信息。
-- `/briefing on|off` - 开启或关闭您的每日收盘前简报。
+- `/briefing on|smart|off` - 设置每日收盘前简报（`on` 每日推送、`smart` 静默巡检仅达标/异常才推、`off` 关闭）。
 - `/task` - 查看自己的当前或最近一次后台任务及进度。
 - `/cancel` - 取消自己的当前后台任务，也可使用任务消息中的取消按钮。
 
@@ -99,7 +99,7 @@ Docker 部署请保留 `.env.example` 中的 `DB_FILE=/app/data/rules.db`，确�
 | `OPPORTUNITY_ALERT_COOLDOWN_MINUTES` | 普通机会告警冷却时间。 | `240` |
 | `OPPORTUNITY_MAX_ALERTS_PER_DAY` | 每条机会规则每日普通告警上限；等级升级可覆盖。 | `1` |
 
-场外联接基金的默认模式是 `ENABLE_INTRADAY_MONITOR=false`：不会注册 60 秒循环任务，仅在 14:50 简报或手动 `/opcheck` 时计算。场内 ETF 需要盘中告警时将该开关设为 `true`。简报还需用户执行一次 `/briefing on`。
+场外联接基金的默认模式是 `ENABLE_INTRADAY_MONITOR=false`：不会注册 60 秒循环任务，仅在 14:50 简报或手动 `/opcheck` 时计算。场内 ETF 需要盘中告警时将该开关设为 `true`。简报还需用户执行一次 `/briefing on`（每日都推）或 `/briefing smart`（静默巡检：每天更新数据但只在达标或异常时推送）。
 
 创建规则后会显示盘中告警、每日简报的实际开关和发送安排。未订阅简报时，可点击“开启每日简报”；只有创建该规则的白名单用户可操作该按钮。两种推送均未启用时会明确提示“当前仅支持手动查询”。管理员未配置有效简报时间时不会显示启用按钮。
 

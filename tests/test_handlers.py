@@ -507,3 +507,35 @@ def test_addop_accepts_alphanumeric_csi_benchmark_code(monkeypatch):
     validated_preset = handlers._validate_addop_args(9, ("008163",))
     assert not isinstance(validated_preset, str)
     assert validated_preset[:3] == ("008163", "515450", "SPCLLHCP")
+
+
+def test_briefing_smart_mode_command_and_guidance(monkeypatch):
+    from src import handlers
+    from src.config import BRIEFING_SMART
+
+    db = Mock(return_value={"daily_briefing_enabled": BRIEFING_SMART})
+    monkeypatch.setattr(handlers, "db_execute", db)
+    monkeypatch.setattr(handlers, "ENABLE_INTRADAY_MONITOR", False)
+    monkeypatch.setattr(handlers, "BRIEFING_TIMES_STR", "14:50")
+
+    reply_text = AsyncMock()
+    reply_html = AsyncMock()
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=9),
+        message=SimpleNamespace(reply_text=reply_text, reply_html=reply_html),
+    )
+
+    # Set smart mode
+    asyncio.run(handlers.briefing_command.__wrapped__(update, SimpleNamespace(args=["smart"])))
+    assert db.call_args.args[1] == (BRIEFING_SMART, 9)
+    assert "静默巡检" in reply_text.await_args.args[0]
+
+    # Query current status without args
+    asyncio.run(handlers.briefing_command.__wrapped__(update, SimpleNamespace(args=[])))
+    assert "静默巡检（达标/异常才推）" in reply_html.await_args.args[0]
+
+    # _delivery_guidance considers smart mode enabled (no "开启每日简报" prompt or manual-only fallback)
+    text, markup = handlers._delivery_guidance(9)
+    assert "静默巡检（达标/异常才推）" in text
+    assert "当前仅支持手动查询" not in text
+    assert markup is None

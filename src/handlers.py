@@ -19,6 +19,10 @@ from telegram.ext import ContextTypes
 from .config import (
     ADMIN_USER_ID,
     AKSHARE_PROXY_LOW_BALANCE_THRESHOLD,
+    BRIEFING_DAILY,
+    BRIEFING_MODE_LABELS,
+    BRIEFING_OFF,
+    BRIEFING_SMART,
     BRIEFING_TIMES_STR,
     CSI_DIVIDEND_YIELD_FIELD,
     ENABLE_AKSHARE_PROXY_PATCH,
@@ -102,26 +106,41 @@ def _briefing_times():
     return sorted(set(valid))
 
 
+def _briefing_mode(row) -> int:
+    if not row:
+        return BRIEFING_OFF
+    try:
+        value = int(row["daily_briefing_enabled"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return BRIEFING_OFF
+    return value if value in BRIEFING_MODE_LABELS else (BRIEFING_DAILY if value else BRIEFING_OFF)
+
+
+def _briefing_mode_label(row) -> str:
+    return BRIEFING_MODE_LABELS.get(_briefing_mode(row), "关闭")
+
+
 def _delivery_guidance(user_id):
     row = db_execute(
         "SELECT daily_briefing_enabled FROM whitelist WHERE user_id = ?",
         (user_id,), fetchone=True, swallow_errors=False,
     )
-    enabled = bool(row and row["daily_briefing_enabled"])
+    mode = _briefing_mode(row)
+    enabled = mode in (BRIEFING_DAILY, BRIEFING_SMART)
     times = _briefing_times()
     lines = [f"盘中自动告警：{'开启' if ENABLE_INTRADAY_MONITOR else '关闭'}"]
     markup = None
     if not times:
         lines.append("每日简报：管理员尚未配置发送时间，请联系管理员开启。")
     else:
-        lines.append(f"每日简报：{'开启' if enabled else '关闭'}")
+        lines.append(f"每日简报：{_briefing_mode_label(row)}")
         lines.append(f"发送安排：交易日 {'、'.join(times)}（上海时间）")
         if not enabled:
             markup = InlineKeyboardMarkup([[InlineKeyboardButton(
                 "开启每日简报", callback_data=f"briefing_on:{user_id}"
             )]])
     if not ENABLE_INTRADAY_MONITOR and not (enabled and times):
-        lines.append("当前仅支持手动查询，不会自动推送。使用 /opcheck 查看评分。")
+        lines.append("当前仅支持手动查询，不会自动推送。使用 /opcheck 查看评分，或用 /briefing smart 开启静默巡检。")
     return "\n".join(lines), markup
 
 
@@ -192,12 +211,12 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (user_id,),
         fetchone=True,
     )
-    briefing_status = "开启" if row and row["daily_briefing_enabled"] else "关闭"
+    briefing_status = _briefing_mode_label(row)
     help_text = f"""
 <b>可用命令：</b>
 
 <b>每日简报</b>
-/briefing <code>on|off</code> - 开/关您的每日简报 (您当前: <b>{briefing_status}</b>)
+/briefing <code>on|smart|off</code> - 设置每日简报（每日推送 / 静默巡检 / 关闭，当前: <b>{briefing_status}</b>）
 
 <b>红利机会监控</b>
 /addop <code>资产代码 [估值基准代码] [最低评分]</code> - 添加机会监控（预设如 008163 可省略基准）
@@ -651,29 +670,43 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (user_id,),
             fetchone=True,
         )
-        status = "开启" if row and row["daily_briefing_enabled"] else "关闭"
+        status = _briefing_mode_label(row)
         await update.message.reply_html(
             f"您的每日简报当前为 <b>{status}</b> 状态。\n\n"
-            "使用 <code>/briefing on</code> 或 <code>/briefing off</code> 来进行设置。"
+            "可选模式：\n"
+            "• <code>/briefing on</code> - 每个交易日收盘前推送简报\n"
+            "• <code>/briefing smart</code> - 静默巡检并积累数据，仅达标或异常时推送\n"
+            "• <code>/briefing off</code> - 关闭"
         )
         return
     command = context.args[0].lower()
     if command == "on":
         db_execute(
-            "UPDATE whitelist SET daily_briefing_enabled = 1 WHERE user_id = ?",
-            (user_id,),
+            "UPDATE whitelist SET daily_briefing_enabled = ? WHERE user_id = ?",
+            (BRIEFING_DAILY, user_id),
             swallow_errors=False,
         )
         await update.message.reply_text("✅ 已为您开启每日收盘前简报功能。")
+    elif command == "smart":
+        db_execute(
+            "UPDATE whitelist SET daily_briefing_enabled = ? WHERE user_id = ?",
+            (BRIEFING_SMART, user_id),
+            swallow_errors=False,
+        )
+        await update.message.reply_text(
+            "✅ 已切换为静默巡检模式。\n"
+            "交易日 14:50 将照常自动更新估值并积累历史数据；"
+            "平时静音，仅在任意规则达到阈值或出现数据异常/降级时推送提醒。"
+        )
     elif command == "off":
         db_execute(
-            "UPDATE whitelist SET daily_briefing_enabled = 0 WHERE user_id = ?",
-            (user_id,),
+            "UPDATE whitelist SET daily_briefing_enabled = ? WHERE user_id = ?",
+            (BRIEFING_OFF, user_id),
             swallow_errors=False,
         )
         await update.message.reply_text("✅ 已为您关闭每日收盘前简报功能。")
     else:
-        await update.message.reply_text("指令格式错误。请使用 /briefing on 或 /briefing off。")
+        await update.message.reply_text("指令格式错误。请使用 /briefing on、/briefing smart 或 /briefing off。")
 
 
 @admin_only
@@ -711,7 +744,8 @@ async def list_whitelist_command(update: Update, context: ContextTypes.DEFAULT_T
     message = "<b>白名单用户列表:</b>\n\n"
     for user in users:
         admin = " (管理员)" if user["user_id"] == ADMIN_USER_ID else ""
-        briefing = " (简报:开)" if user["daily_briefing_enabled"] else ""
+        mode = _briefing_mode(user)
+        briefing = " (简报:开)" if mode == BRIEFING_DAILY else (" (简报:静默)" if mode == BRIEFING_SMART else "")
         message += f"- <code>{user['user_id']}</code>{admin}{briefing}\n"
     await update.message.reply_html(message)
 

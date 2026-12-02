@@ -748,3 +748,121 @@ def test_daily_briefing_orders_priority_overview_and_shows_dca_and_risk(monkeypa
     # Detail body should also appear in descending score order: 008163 -> 515100 -> 515180
     detail_part = text.split("🏆 <b>今日优先级速览</b>")[1]
     assert detail_part.index("南方标普红利低波50ETF联接A") < detail_part.index("红利低波100ETF") < detail_part.index("中证红利ETF")
+
+
+def test_smart_briefing_silent_when_below_threshold_and_healthy_including_cold_start_and_overheat(monkeypatch, mock_calendar_preload):
+    from src import jobs
+    from src.opportunity import OpportunitySnapshot
+
+    now = datetime.fromisoformat("2026-12-02T14:50:00+08:00")
+    monkeypatch.setattr(jobs, "datetime", SimpleNamespace(now=lambda tz=None: now))
+    monkeypatch.setattr(jobs, "is_trading_day", lambda *a: True)
+    monkeypatch.setattr(jobs, "calendar_covers", lambda *a: True)
+
+    rules = [
+        {"id": 1, "user_id": 9, "asset_code": "008163", "asset_name": "标普红利50A", "pricing_asset_code": "515450", "benchmark_code": "SPCLLHCP", "min_score": 72},
+        {"id": 2, "user_id": 9, "asset_code": "515180", "asset_name": "中证红利ETF", "pricing_asset_code": None, "benchmark_code": "000922", "min_score": 75},
+    ]
+
+    def fake_db_execute(query, *args, **kwargs):
+        if "FROM whitelist" in query:
+            return [{"user_id": 9, "daily_briefing_enabled": 2}]
+        if "FROM opportunity_rules" in query:
+            return rules
+        return []
+
+    snapshots_by_id = {
+        1: OpportunitySnapshot(
+            1, "008163", "标普红利50A", "SPCLLHCP", "标普红利50", now.isoformat(),
+            valuation_score=30, total_score=65, level="MODERATE",
+            scoring_mode="ABSOLUTE_FALLBACK", data_quality="INSUFFICIENT_VALUATION_HISTORY",
+            technical_price_basis="qfq_realtime", pricing_asset_code="515450",
+        ),
+        2: OpportunitySnapshot(
+            2, "515180", "中证红利ETF", "000922", "中证红利", now.isoformat(),
+            valuation_score=8, ma200_deviation=0.14, crowding_ratio=1.72, crowding_level="OVERHEATED",
+            total_score=16, level="NEUTRAL", scoring_mode="PERCENTILE", data_quality="OK",
+            technical_price_basis="qfq_realtime",
+        ),
+    }
+
+    async def fake_eval(rule, context, **kwargs):
+        return snapshots_by_id[rule["id"]]
+
+    save_snap = Mock()
+    record_eval = Mock()
+    send_msg = AsyncMock()
+    monkeypatch.setattr(jobs, "db_execute", fake_db_execute)
+    monkeypatch.setattr(jobs, "rule_is_current", lambda r: True)
+    monkeypatch.setattr(jobs, "_fetch_all_realtime_quotes", AsyncMock(return_value=({"515450": object(), "515180": object()}, True)))
+    monkeypatch.setattr(jobs, "_load_opportunity_history", AsyncMock(return_value={}))
+    monkeypatch.setattr(jobs, "evaluate_opportunity", fake_eval)
+    monkeypatch.setattr(jobs, "save_opportunity_snapshot", save_snap)
+    monkeypatch.setattr(jobs, "record_rule_evaluation", record_eval)
+
+    ctx = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send_msg))
+    asyncio.run(jobs._daily_briefing_job(ctx))
+
+    # Daily valuation & snapshot persistence still runs, while Telegram stays quiet
+    assert save_snap.call_count == 2
+    assert record_eval.call_count == 2
+    send_msg.assert_not_awaited()
+
+
+def test_smart_briefing_pushes_on_threshold_hit_or_data_anomaly(monkeypatch, mock_calendar_preload):
+    from src import jobs
+    from src.opportunity import OpportunitySnapshot
+
+    now = datetime.fromisoformat("2026-12-02T14:50:00+08:00")
+    monkeypatch.setattr(jobs, "datetime", SimpleNamespace(now=lambda tz=None: now))
+    monkeypatch.setattr(jobs, "is_trading_day", lambda *a: True)
+    monkeypatch.setattr(jobs, "calendar_covers", lambda *a: True)
+
+    rules = [
+        {"id": 1, "user_id": 9, "asset_code": "008163", "asset_name": "标普红利50A", "pricing_asset_code": "515450", "benchmark_code": "SPCLLHCP", "min_score": 72},
+        {"id": 2, "user_id": 9, "asset_code": "515180", "asset_name": "中证红利ETF", "pricing_asset_code": None, "benchmark_code": "000922", "min_score": 75},
+        {"id": 3, "user_id": 9, "asset_code": "515100", "asset_name": "红利低波100", "pricing_asset_code": None, "benchmark_code": "930955", "min_score": 75},
+    ]
+
+    def fake_db_execute(query, *args, **kwargs):
+        if "FROM whitelist" in query:
+            return [{"user_id": 9, "daily_briefing_enabled": 2}]
+        if "FROM opportunity_rules" in query:
+            return rules
+        return []
+
+    async def fake_eval(rule, context, **kwargs):
+        if rule["id"] == 1:
+            return OpportunitySnapshot(
+                1, "008163", "标普红利50A", "SPCLLHCP", "标普红利50", now.isoformat(),
+                valuation_score=34, total_score=74, level="MODERATE",
+                scoring_mode="PERCENTILE", data_quality="OK",
+                technical_price_basis="qfq_realtime", pricing_asset_code="515450",
+            )
+        if rule["id"] == 2:
+            return OpportunitySnapshot(
+                2, "515180", "中证红利ETF", "000922", "中证红利", now.isoformat(),
+                valuation_score=20, total_score=40, level="WATCH",
+                scoring_mode="PERCENTILE", data_quality="STALE_VALUATION",
+                technical_price_basis="qfq_realtime",
+            )
+        raise RuntimeError("boom")
+
+    send_msg = AsyncMock()
+    monkeypatch.setattr(jobs, "db_execute", fake_db_execute)
+    monkeypatch.setattr(jobs, "rule_is_current", lambda r: True)
+    monkeypatch.setattr(jobs, "_fetch_all_realtime_quotes", AsyncMock(return_value=({"515450": object(), "515180": object(), "515100": object()}, True)))
+    monkeypatch.setattr(jobs, "_load_opportunity_history", AsyncMock(return_value={}))
+    monkeypatch.setattr(jobs, "evaluate_opportunity", fake_eval)
+    monkeypatch.setattr(jobs, "save_opportunity_snapshot", Mock())
+    monkeypatch.setattr(jobs, "record_rule_evaluation", Mock())
+
+    ctx = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send_msg))
+    asyncio.run(jobs._daily_briefing_job(ctx))
+
+    send_msg.assert_awaited_once()
+    text = send_msg.await_args.kwargs["text"]
+    assert "收盘前红利机会提醒" in text
+    assert "008163 达到补仓阈值（74 ≥ 72）" in text
+    assert "515180 数据异常/降级（估值过期）" in text
+    assert "515100 查询失败" in text

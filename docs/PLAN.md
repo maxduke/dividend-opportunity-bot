@@ -47,6 +47,7 @@ PR [#13](https://github.com/maxduke/dividend-opportunity-bot/pull/13)，合并�
 - [x] 免费非中证估值源适配器（目标 ETF 全持仓 + 腾讯批量估值计算股息率 / 调和 PE / PB）与历史估值 CSV 导入脚本 `scripts/import_valuation_csv.py`。
 - [x] 下线旧版 V1 并统一为 6 因子正交评分模型：估值 45 分（股息率 20、利差/国债比值 15、PB 估值 10）+ 长期 MA200 25 分 + 战术 RSI14 20 分 + 20/120 日量比拥挤度 10 分（过热门控封顶 `MODERATE`），以及评分变化归因。
 - [x] 每日简报顶部优先级速览（按分排序 + Smart DCA 参考倍数）与高位过热/偏贵风控警示标签。
+- [x] 每日简报支持 `/briefing smart` 静默巡检模式（每日自动积累估值与快照，平时静音，仅达补仓阈值或发生故障/降级时推送提醒）。
 - [x] 升级 `scripts/analyze_scoring.py` 支持 6 因子实证回测、因子 Spearman IC 与 Smart DCA 对比。
 
 ## 后续待办
