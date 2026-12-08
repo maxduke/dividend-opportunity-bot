@@ -1,0 +1,4 @@
+asset,benchmark,price_basis,price_sessions,price_start,price_end,known_suspensions,dd_mature_full_sessions,dd_mature_partial_sessions,dd_invalid_sessions,valuation_total_rows,valuation_dy_rows,full_v2_replay_rows,full_v2_percentile_rows,revision_regime_note
+515180,000922,hfq,1687,2019-12-20,2026-12-07,,680,252,0,274,20,1211,0,standard
+515100,930955,hfq,1560,2020-07-03,2026-12-07,,553,252,0,20,20,19,0,standard
+515450,SPCLLHCP,hfq,1646,2020-02-26,2026-12-07,,639,252,0,0,0,0,0,standard
