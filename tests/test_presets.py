@@ -64,3 +64,14 @@ def test_resolve_pricing_asset_code_handles_dicts_and_sqlite_rows():
     assert resolve_pricing_asset_code(rows[0]) == "515450"
     assert resolve_pricing_asset_code(rows[1]) == "515180"
     conn.close()
+
+
+def test_benchmark_methodology_revision_metadata():
+    h30269 = get_benchmark_meta("H30269")
+    sh000015 = get_benchmark_meta("000015")
+    zz000922 = get_benchmark_meta("000922")
+    assert h30269 is not None and h30269.methodology_revision_date == "2026-12-14"
+    assert h30269.methodology_revision_note
+    assert sh000015 is not None and sh000015.methodology_revision_date == "2026-12-14"
+    assert sh000015.methodology_revision_note
+    assert zz000922 is not None and zz000922.methodology_revision_date is None

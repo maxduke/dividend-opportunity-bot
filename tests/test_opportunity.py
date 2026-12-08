@@ -1297,3 +1297,54 @@ def test_optional_active_candidate_gating_transition_attribution_and_rollback(mo
     switched_rule = _rule(last_monitor_score=65, last_monitor_level="MODERATE", last_monitor_model="v2_dd_15_10_v1", last_monitor_feature_version="dd_v1")
     assert snap_rollback.scoring_model == "v2"
     assert should_send_opportunity_alert(switched_rule, snap_rollback, now=now_ts) == (False, "model-baseline-reset")
+
+
+def test_benchmark_methodology_revision_note_appears_only_on_or_after_effective_date(
+    monkeypatch, mock_calendar_preload
+):
+    from src import opportunity
+    from src.data_fetcher import RealtimeQuote
+    from src.market import CHINA_CALENDAR
+
+    xshg_days = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2025-01-01", end_date="2026-12-15")]
+    dates_pre = [d for d in xshg_days if d <= date(2026, 12, 11)][-300:]
+    dates_post = [d for d in xshg_days if d <= date(2026, 12, 14)][-300:]
+
+    def make_hist(dates_list):
+        df = pd.DataFrame({"收盘": [1.0] * len(dates_list), "成交额": [100.0] * len(dates_list)}, index=pd.DatetimeIndex(dates_list))
+        df.attrs.update(price_basis="qfq", price_basis_asof=dates_list[-1].isoformat(), technical_history_days=550)
+        return df
+
+    rule = _rule(id=1, asset_code="512890", benchmark_code="H30269", benchmark_name="红利低波")
+    monkeypatch.setattr(opportunity, "get_valuation_history", lambda *args: [])
+    monkeypatch.setattr(opportunity, "trading_sessions_elapsed", lambda *args: 0)
+
+    # Pre-effective date: 2026-12-11 -> no revision note
+    now_pre = datetime(2026, 12, 11, 14, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+    val_pre = {"valuation_date": "2026-12-11", "benchmark_name": "红利低波", "pe1": 8.0, "pe2": 8.0, "pb": 0.9, "dividend_yield1": 5.0, "dividend_yield2": 5.0}
+    bond_pre = {"yield_date": "2026-12-11", "cn10y": 1.8, "source": "chinabond"}
+    monkeypatch.setattr(opportunity, "_now", lambda: now_pre)
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=val_pre))
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond_pre))
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond_pre])
+    snap_pre = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=RealtimeQuote(1.0, now_pre), hist_df=make_hist(dates_pre))
+    )
+    assert all("2026-12-14" not in note for note in snap_pre.data_notes)
+
+    # Effective date: 2026-12-14 -> advisory note included without changing V2 score/level/quality
+    now_post = datetime(2026, 12, 14, 14, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+    val_post = {**val_pre, "valuation_date": "2026-12-14"}
+    bond_post = {**bond_pre, "yield_date": "2026-12-14"}
+    monkeypatch.setattr(opportunity, "_now", lambda: now_post)
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=val_post))
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond_post))
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond_post])
+    snap_post = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=RealtimeQuote(1.0, now_post), hist_df=make_hist(dates_post))
+    )
+    assert snap_post.total_score == snap_pre.total_score
+    assert snap_post.level == snap_pre.level
+    assert snap_post.data_quality == snap_pre.data_quality
+    assert any("2026-12-14 实施编制方案修订" in note for note in snap_post.data_notes)
+    assert "2026-12-14 实施编制方案修订" in format_opportunity_detail(snap_post)

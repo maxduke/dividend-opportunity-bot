@@ -59,7 +59,7 @@ from .drawdown import (
     evaluate_drawdown_candidate,
 )
 from .market import ensure_trade_days_loaded, trading_sessions_elapsed
-from .presets import resolve_pricing_asset_code
+from .presets import get_benchmark_meta, resolve_pricing_asset_code
 from .metrics import (
     VALID_ADVICE_DATA_QUALITIES,
     assess_high_risk_warning,
@@ -667,6 +667,13 @@ async def evaluate_opportunity(
         data_quality = "DEGRADED"
     if cn10y_source == "sina":
         notes.append("中国十年期国债数据来源：Sina 回退源")
+
+    bm_meta = get_benchmark_meta(benchmark_code)
+    if bm_meta and bm_meta.methodology_revision_date and bm_meta.methodology_revision_note:
+        rev_date = _date_or_none(bm_meta.methodology_revision_date)
+        obs_date = valuation_date or now.date()
+        if rev_date is not None and obs_date >= rev_date:
+            notes.append(bm_meta.methodology_revision_note)
 
     dd_features: Optional[DrawdownFeatures] = None
     shadow_result = None
