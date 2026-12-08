@@ -1211,3 +1211,89 @@ def test_phase1_drawdown_diagnostics_and_shadow_do_not_alter_v2(monkeypatch, moc
     assert "回撤与风险（研究指标）" in detail
     assert "近3年历史最大回撤" in detail
     assert "仅验证，不作为操作信号" in detail
+
+
+def test_optional_active_candidate_gating_transition_attribution_and_rollback(monkeypatch, mock_calendar_preload):
+    from src import opportunity
+    from src.data_fetcher import RealtimeQuote
+    from src.market import CHINA_CALENDAR
+
+    xshg_days = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2020-01-01", end_date="2026-12-04")]
+    dates = xshg_days[-1020:]
+    closes = [1.00] * 700 + [1.20] * 120 + [1.00] * 200
+    hist_long = pd.DataFrame({"收盘": closes, "成交额": [100.0] * 1020}, index=pd.DatetimeIndex(dates))
+    hist_long.attrs.update(price_basis="qfq", price_basis_asof="2026-12-04", technical_history_days=1800)
+    hist_short = hist_long.iloc[-300:].copy()
+    hist_short.attrs.update(price_basis="qfq", price_basis_asof="2026-12-04", technical_history_days=550)
+
+    now_ts = datetime(2026, 12, 4, 14, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+    val_date = dates[-1].isoformat()
+    valuation = {
+        "valuation_date": val_date,
+        "benchmark_name": "中证红利",
+        "pe1": 8.0,
+        "pe2": 8.0,
+        "pb": 0.85,
+        "dividend_yield1": 5.2,
+        "dividend_yield2": 5.2,
+    }
+    bond = {"yield_date": val_date, "cn10y": 1.8, "source": "chinabond"}
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922", min_score=60, last_score=50, last_level="WATCH", last_monitor_score=50, last_monitor_level="WATCH", last_monitor_model="v2")
+
+    monkeypatch.setattr(opportunity, "_now", lambda: now_ts)
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=valuation))
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond))
+    monkeypatch.setattr(opportunity, "get_valuation_history", lambda *args: [])
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond])
+    monkeypatch.setattr(opportunity, "trading_sessions_elapsed", lambda *args: 0)
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", True)
+    monkeypatch.setattr(opportunity, "OPPORTUNITY_ACTIVE_MODEL", "v2_dd_15_10_v1")
+
+    # 1. Unavailable drawdown history marks candidate unavailable & blocks alert/DCA/baseline
+    snap_unavail = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=RealtimeQuote(0.95, now_ts), hist_df=hist_short)
+    )
+    assert snap_unavail.scoring_model == "v2_dd_15_10_v1"
+    assert snap_unavail.active_model_available is False
+    assert opportunity.monitor_snapshot_validity(snap_unavail) == (False, "candidate-drawdown-unavailable")
+    assert opportunity.snapshot_dca_action(snap_unavail) == "数据降级/暂不建议"
+    assert should_send_opportunity_alert(rule, snap_unavail, now=now_ts) == (False, "candidate-drawdown-unavailable")
+    assert "候选模型降级" in format_opportunity_detail(snap_unavail)
+
+    # 2. Mature drawdown history activates candidate score cleanly and resets baseline silently on switch
+    snap_active = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=RealtimeQuote(0.95, now_ts), hist_df=hist_long)
+    )
+    assert snap_active.scoring_model == "v2_dd_15_10_v1"
+    assert snap_active.active_model_available is True
+    assert snap_active.ma200_score is not None
+    assert snap_active.drawdown_score is not None
+    assert "回撤分位：" in format_opportunity_detail(snap_active)
+    assert should_send_opportunity_alert(rule, snap_active, now=now_ts) == (False, "model-baseline-reset")
+
+    # 3. Same-version attribution includes MA200 & 回撤; cross-model returns None
+    prev_same = OpportunitySnapshot(
+        rule_id=1, asset_code="515180", asset_name="ETF", benchmark_code="000922", benchmark_name="BM",
+        snapshot_at=now_ts.isoformat(), scoring_model="v2_dd_15_10_v1", drawdown_feature_version="dd_v1",
+        valuation_score=snap_active.valuation_score, ma200_score=snap_active.ma200_score,
+        drawdown_score=max(0.0, (snap_active.drawdown_score or 0.0) - 4.0),
+        long_term_score=max(0.0, snap_active.long_term_score - 4.0),
+        tactical_score=snap_active.tactical_score, crowding_score=snap_active.crowding_score,
+        total_score=snap_active.total_score - 4.0,
+    )
+    delta, reason = opportunity.compute_score_attribution(prev_same, snap_active)
+    assert delta == pytest.approx(4.0)
+    assert "回撤+4" in (reason or "")
+
+    prev_v2 = _snapshot(50, "WATCH")
+    prev_v2.scoring_model = "v2"
+    assert opportunity.compute_score_attribution(prev_v2, snap_active) == (None, None)
+
+    # 4. Rollback to v2 triggers silent model-baseline-reset
+    monkeypatch.setattr(opportunity, "OPPORTUNITY_ACTIVE_MODEL", "v2")
+    snap_rollback = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=RealtimeQuote(0.95, now_ts), hist_df=hist_long)
+    )
+    switched_rule = _rule(last_monitor_score=65, last_monitor_level="MODERATE", last_monitor_model="v2_dd_15_10_v1", last_monitor_feature_version="dd_v1")
+    assert snap_rollback.scoring_model == "v2"
+    assert should_send_opportunity_alert(switched_rule, snap_rollback, now=now_ts) == (False, "model-baseline-reset")

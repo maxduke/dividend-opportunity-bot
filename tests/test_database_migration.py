@@ -84,7 +84,7 @@ def test_legacy_database_migration_is_non_destructive(monkeypatch, tmp_path):
         row["name"]
         for row in database.db_execute("PRAGMA table_info(opportunity_rules)", fetchall=True)
     }
-    assert "pricing_asset_code" in rule_columns
+    assert {"pricing_asset_code", "last_monitor_feature_version", "last_monitor_methodology_version"} <= rule_columns
     val_columns = {
         row["name"]
         for row in database.db_execute("PRAGMA table_info(benchmark_valuation_snapshots)", fetchall=True)
@@ -127,6 +127,9 @@ def test_legacy_database_migration_is_non_destructive(monkeypatch, tmp_path):
         "shadow_total_score",
         "shadow_level",
         "shadow_reason",
+        "active_model_available",
+        "ma200_score",
+        "drawdown_score",
     } <= snapshot_columns
     # Idempotent re-init preserves legacy rows with NULL drawdown columns.
     database.db_init()

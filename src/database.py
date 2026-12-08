@@ -91,6 +91,8 @@ def db_init():
                 last_monitor_score REAL,
                 last_monitor_level TEXT,
                 last_monitor_model TEXT,
+                last_monitor_feature_version TEXT,
+                last_monitor_methodology_version TEXT,
                 last_alert_score REAL,
                 last_alert_level TEXT,
                 last_alert_at TEXT,
@@ -201,6 +203,9 @@ def db_init():
                 shadow_total_score REAL,
                 shadow_level TEXT,
                 shadow_reason TEXT,
+                active_model_available INTEGER,
+                ma200_score REAL,
+                drawdown_score REAL,
                 alert_sent INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(rule_id) REFERENCES opportunity_rules(id)
             )''')
@@ -266,6 +271,9 @@ def _ensure_opportunity_snapshot_schema(cursor: sqlite3.Cursor):
         ("shadow_total_score", "REAL"),
         ("shadow_level", "TEXT"),
         ("shadow_reason", "TEXT"),
+        ("active_model_available", "INTEGER"),
+        ("ma200_score", "REAL"),
+        ("drawdown_score", "REAL"),
         ("alert_sent", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column not in existing:
@@ -293,6 +301,10 @@ def _ensure_opportunity_rule_schema(cursor: sqlite3.Cursor):
         cursor.execute("UPDATE opportunity_rules SET last_monitor_level = last_level")
     if "last_monitor_model" not in existing:
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_model TEXT")
+    if "last_monitor_feature_version" not in existing:
+        cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_feature_version TEXT")
+    if "last_monitor_methodology_version" not in existing:
+        cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_methodology_version TEXT")
 
 
 def _ensure_benchmark_valuation_schema(cursor: sqlite3.Cursor):

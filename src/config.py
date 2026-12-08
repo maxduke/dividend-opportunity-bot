@@ -6,6 +6,8 @@ import os
 import re
 import sys
 
+from .scoring_config import DRAWDOWN_CANDIDATE_MODELS
+
 # --- 日志配置 ---
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -99,6 +101,10 @@ VALUATION_PERCENTILE_LOOKBACK_YEARS = _parse_int('VALUATION_PERCENTILE_LOOKBACK_
 CSI_DIVIDEND_YIELD_FIELD = os.getenv('CSI_DIVIDEND_YIELD_FIELD', '股息率2')
 _LEGACY_SCORING_MODEL_ENV = os.getenv('SCORING_MODEL', '').strip().lower()
 SCORING_MODEL = 'v2'
+OPPORTUNITY_ACTIVE_MODEL = (os.getenv('OPPORTUNITY_ACTIVE_MODEL', 'v2').strip().lower() or 'v2')
+VALID_OPPORTUNITY_ACTIVE_MODELS = frozenset(
+    {'v2'} | {k for k, v in DRAWDOWN_CANDIDATE_MODELS.items() if v.get('promotable', False)}
+)
 BROAD_MARKET_SYMBOL = os.getenv('BROAD_MARKET_SYMBOL', 'sh000300').strip()
 OPPORTUNITY_ALERT_THRESHOLD = _parse_float('OPPORTUNITY_ALERT_THRESHOLD', 60.0)
 MIN_VALUATION_SCORE_FOR_OPPORTUNITY = _parse_float('MIN_VALUATION_SCORE_FOR_OPPORTUNITY', 18.0)
@@ -240,6 +246,16 @@ def validate_config():
         )
     if ENABLE_DRAWDOWN_SHADOW and not ENABLE_DRAWDOWN_DIAGNOSTICS:
         errors.append("ENABLE_DRAWDOWN_SHADOW=true 时必须同时启用 ENABLE_DRAWDOWN_DIAGNOSTICS=true")
+    if OPPORTUNITY_ACTIVE_MODEL not in VALID_OPPORTUNITY_ACTIVE_MODELS:
+        allowed = ", ".join(sorted(VALID_OPPORTUNITY_ACTIVE_MODELS))
+        errors.append(
+            f"OPPORTUNITY_ACTIVE_MODEL={OPPORTUNITY_ACTIVE_MODEL!r} 不受支持；"
+            f"允许值为: {allowed}"
+        )
+    elif OPPORTUNITY_ACTIVE_MODEL != 'v2' and not ENABLE_DRAWDOWN_DIAGNOSTICS:
+        errors.append(
+            f"OPPORTUNITY_ACTIVE_MODEL={OPPORTUNITY_ACTIVE_MODEL} 时必须启用 ENABLE_DRAWDOWN_DIAGNOSTICS=true"
+        )
     if VALUATION_CACHE_HOURS <= 0:
         errors.append(f"VALUATION_CACHE_HOURS 必须 > 0，当前值: {VALUATION_CACHE_HOURS}")
     if BOND_CACHE_HOURS <= 0:
@@ -354,7 +370,7 @@ def log_config():
         f"ETF持仓缓存: {ETF_HOLDINGS_CACHE_DAYS}天"
     )
     logger.info(
-        f"估值字段: {CSI_DIVIDEND_YIELD_FIELD}，评分模型: 6因子正交模型，"
+        f"估值字段: {CSI_DIVIDEND_YIELD_FIELD}，评分模型: {OPPORTUNITY_ACTIVE_MODEL}，"
         f"机会告警阈值: {OPPORTUNITY_ALERT_THRESHOLD}"
     )
     if _LEGACY_SCORING_MODEL_ENV == 'v1':

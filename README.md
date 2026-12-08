@@ -74,6 +74,7 @@ Docker 部署请保留 `.env.example` 中的 `DB_FILE=/app/data/rules.db`，确�
 | `ENABLE_DRAWDOWN_DIAGNOSTICS` | 是否启用回撤与历史最大回撤研究诊断指标（不改变 V2 决策）。 | `false` |
 | `ENABLE_DRAWDOWN_SHADOW`      | 是否计算影子候选模型 `v2_dd_15_10_v1`（需同时开启回撤诊断，仅记录不告警）。 | `false` |
 | `DRAWDOWN_HISTORY_DAYS`       | 回撤分位（3 年参考）与历史最大回撤所需的长历史自然日窗口。 | `1800` |
+| `OPPORTUNITY_ACTIVE_MODEL`    | 激活的评分模型（默认 `v2`；仅在研究通过且人工审批后显式切换候选模型，未知值拒绝启动）。 | `v2` |
 
 ### 高级配置
 
@@ -194,6 +195,7 @@ docker compose up -d --build
   ENABLE_DRAWDOWN_SHADOW=true
   DRAWDOWN_HISTORY_DAYS=1800
   ```
+- **激活门控与回滚**：生产默认保持 `OPPORTUNITY_ACTIVE_MODEL=v2`。仅在研究决策为 `GO`、完成连续至少 **20 个交易日** 的线上真实影子对照（可用性、请求成本、无误报）并获得人工明确批准后，才可切换 `OPPORTUNITY_ACTIVE_MODEL`（如 `v2_dd_15_10_v1`）。切换或回滚 `OPPORTUNITY_ACTIVE_MODEL=v2` 后，系统将在首次有效盘中监控时静默重建告警基线，不因模型切换触发误告警，且完整保留历史 V2 快照。
 - **详情展示示例**（开启诊断与影子评分后，`/opcheck` 完整明细末尾新增研究块）：
   ```text
   📉 回撤与风险（研究指标）

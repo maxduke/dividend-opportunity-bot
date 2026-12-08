@@ -24,6 +24,7 @@ from .config import (
     KEY_HIST_CACHE,
     KEY_LONG_HIST_CACHE,
     MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
+    OPPORTUNITY_ACTIVE_MODEL,
     OPPORTUNITY_ALERT_COOLDOWN_MINUTES,
     OPPORTUNITY_ALERT_THRESHOLD,
     OPPORTUNITY_LEVEL_LABELS,
@@ -85,7 +86,12 @@ from .metrics import (
     total_score,
     valid_close_count,
 )
-from .scoring_config import CROWDING_OVERHEAT_THRESHOLD, DRAWDOWN_SHADOW_MODEL_ID
+from .scoring_config import (
+    CROWDING_OVERHEAT_THRESHOLD,
+    DRAWDOWN_CANDIDATE_MODELS,
+    DRAWDOWN_FEATURE_VERSION,
+    DRAWDOWN_SHADOW_MODEL_ID,
+)
 from .utils import split_message
 from .valuation_fetcher import (
     BondCurve,
@@ -175,6 +181,9 @@ class OpportunitySnapshot:
     shadow_total_score: Optional[float] = None
     shadow_level: Optional[str] = None
     shadow_reason: Optional[str] = None
+    active_model_available: Optional[bool] = None
+    ma200_score: Optional[float] = None
+    drawdown_score: Optional[float] = None
 
 
 def _now() -> datetime:
@@ -217,16 +226,27 @@ def _format_signed_delta(value: float) -> str:
     return f"{value:+.1f}"
 
 
+def _snapshot_feature_version(scoring_model: Optional[str], drawdown_feature_version: Optional[str]) -> str:
+    model = _normalized_model(scoring_model, "v2")
+    if model in {"v1", "v2"}:
+        return ""
+    return str(drawdown_feature_version or DRAWDOWN_FEATURE_VERSION).strip().lower()
+
+
 def compute_score_attribution(
     previous_snapshot,
     current_snapshot: OpportunitySnapshot,
 ) -> tuple[Optional[float], Optional[str]]:
-    """Explain total score change vs the previous snapshot of the same model."""
+    """Explain total score change vs the previous snapshot of the same model & feature version."""
     if previous_snapshot is None:
         return None, None
     prev_model = str(_row_value(previous_snapshot, "scoring_model") or "v1").strip().lower()
     curr_model = str(current_snapshot.scoring_model or "v1").strip().lower()
     if prev_model != curr_model:
+        return None, None
+    prev_fv = _snapshot_feature_version(prev_model, _row_value(previous_snapshot, "drawdown_feature_version"))
+    curr_fv = _snapshot_feature_version(curr_model, current_snapshot.drawdown_feature_version)
+    if prev_fv != curr_fv:
         return None, None
 
     prev_total = _float_or_none(_row_value(previous_snapshot, "total_score"))
@@ -241,14 +261,21 @@ def compute_score_attribution(
     prev_tac = _float_or_none(_row_value(previous_snapshot, "tactical_score")) or 0.0
     prev_crowd = _float_or_none(_row_value(previous_snapshot, "crowding_score"))
     if prev_crowd is None:
-        prev_crowd = max(0.0, prev_total - prev_val - prev_lt - prev_tac) if curr_model == "v2" else 0.0
+        prev_crowd = max(0.0, prev_total - prev_val - prev_lt - prev_tac) if curr_model != "v1" else 0.0
 
-    diffs = [
-        ("估值", current_snapshot.valuation_score - prev_val),
-        ("长期", current_snapshot.long_term_score - prev_lt),
-        ("战术", current_snapshot.tactical_score - prev_tac),
-    ]
-    if curr_model == "v2":
+    diffs = [("估值", current_snapshot.valuation_score - prev_val)]
+    if curr_model in DRAWDOWN_CANDIDATE_MODELS and current_snapshot.ma200_score is not None and current_snapshot.drawdown_score is not None:
+        prev_ma = _float_or_none(_row_value(previous_snapshot, "ma200_score"))
+        prev_dd = _float_or_none(_row_value(previous_snapshot, "drawdown_score"))
+        if prev_ma is not None and prev_dd is not None:
+            diffs.append(("MA200", current_snapshot.ma200_score - prev_ma))
+            diffs.append(("回撤", current_snapshot.drawdown_score - prev_dd))
+        else:
+            diffs.append(("长期", current_snapshot.long_term_score - prev_lt))
+    else:
+        diffs.append(("长期", current_snapshot.long_term_score - prev_lt))
+    diffs.append(("战术", current_snapshot.tactical_score - prev_tac))
+    if curr_model != "v1":
         diffs.append(("拥挤", current_snapshot.crowding_score - prev_crowd))
 
     parts = [f"{label}{_format_signed_delta(diff)}" for label, diff in diffs if abs(diff) >= 0.05]
@@ -717,6 +744,49 @@ async def evaluate_opportunity(
     def _iso_or_none(value: Optional[date]) -> Optional[str]:
         return value.isoformat() if isinstance(value, date) else None
 
+    active_model = _normalized_model(OPPORTUNITY_ACTIVE_MODEL, "v2")
+    scoring_model_used = "v2"
+    active_model_available: Optional[bool] = None
+    ma200_subscore: Optional[float] = long_term_score
+    drawdown_subscore: Optional[float] = None
+    effective_long_term = long_term_score
+    effective_total = score
+    effective_level = level
+
+    if active_model != "v2":
+        scoring_model_used = active_model
+        active_cand = evaluate_drawdown_candidate(
+            model_id=active_model,
+            technical_basis_available=technical_basis_available,
+            valuation_score=valuation_score,
+            ma200_deviation=ma_deviation,
+            tactical_score=tactical_score,
+            crowding_score=crowding_score,
+            drawdown_features=dd_features,
+            valuation_available=valuation_available,
+            stale_valuation=stale,
+            min_valuation_score=MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
+            scoring_mode=scoring_mode,
+            crowding_ratio=crowding_ratio,
+        )
+        if active_cand.total_score is not None:
+            active_model_available = True
+            ma200_subscore = active_cand.ma200_score
+            drawdown_subscore = active_cand.drawdown_score
+            effective_long_term = round((ma200_subscore or 0.0) + (drawdown_subscore or 0.0), 2)
+            effective_total = active_cand.total_score
+            effective_level = active_cand.level or "NEUTRAL"
+            if active_cand.reason == "partial-drawdown-history-rare-cap":
+                notes.append("回撤历史尚处于部分参考窗口（2年+），最高机会等级封顶为较强机会")
+        else:
+            active_model_available = False
+            ma200_subscore = None
+            drawdown_subscore = None
+            notes.append(
+                f"当前启用模型 {active_model} 的回撤数据不可用（{active_cand.reason or 'unavailable'}），"
+                "以下 V2 评分仅作诊断参考，不触发告警或定投建议"
+            )
+
     snapshot = OpportunitySnapshot(
         rule_id=int(rule["id"]),
         asset_code=asset_code,
@@ -744,10 +814,10 @@ async def evaluate_opportunity(
         dividend_yield_score=dividend_yield_score,
         spread_score=spread_score,
         valuation_score=valuation_score,
-        long_term_score=long_term_score,
+        long_term_score=effective_long_term,
         tactical_score=tactical_score,
-        total_score=score,
-        level=level,
+        total_score=effective_total,
+        level=effective_level,
         scoring_mode=scoring_mode,
         data_quality=data_quality,
         data_notes=notes,
@@ -758,7 +828,7 @@ async def evaluate_opportunity(
         technical_price_date=technical_price_date,
         technical_price_basis=technical_price_basis,
         pricing_asset_code=pricing_code,
-        scoring_model="v2",
+        scoring_model=scoring_model_used,
         dividend_bond_ratio=dividend_bond_ratio,
         pe_percentile=pe_percentile,
         pb_percentile=pb_percentile,
@@ -790,6 +860,9 @@ async def evaluate_opportunity(
         shadow_total_score=shadow_result.total_score if shadow_result else None,
         shadow_level=shadow_result.level if shadow_result else None,
         shadow_reason=shadow_result.reason if shadow_result else None,
+        active_model_available=active_model_available,
+        ma200_score=ma200_subscore,
+        drawdown_score=drawdown_subscore,
     )
     if previous_snapshot is None and int(rule["id"]) > 0 and database._conn is not None:
         try:
@@ -840,6 +913,8 @@ _INVALID_MONITOR_QUALITIES = {
 
 def monitor_snapshot_validity(snapshot) -> tuple[bool, Optional[str]]:
     """Shared validity gate for monitor alerting and alert-baseline updates."""
+    if getattr(snapshot, "active_model_available", None) is False:
+        return False, "candidate-drawdown-unavailable"
     basis = getattr(snapshot, "technical_price_basis", None)
     if basis == "unavailable":
         return False, "technical-data-unavailable"
@@ -896,8 +971,9 @@ def save_opportunity_snapshot(
             drawdown_price_basis, drawdown_status, drawdown_reason,
             drawdown_feature_version, shadow_model_id, shadow_ma200_score,
             shadow_drawdown_score, shadow_total_score, shadow_level, shadow_reason,
+            active_model_available, ma200_score, drawdown_score,
             alert_sent, spot_price
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             snapshot.rule_id,
@@ -968,6 +1044,9 @@ def save_opportunity_snapshot(
             snapshot.shadow_total_score,
             snapshot.shadow_level,
             snapshot.shadow_reason,
+            None if snapshot.active_model_available is None else int(bool(snapshot.active_model_available)),
+            snapshot.ma200_score,
+            snapshot.drawdown_score,
             int(alert_sent),
             snapshot.spot_price,
         ),
@@ -991,8 +1070,13 @@ def record_rule_evaluation(
     observed_at = snapshot.snapshot_at
     display_is_newer = "last_observed_at IS NULL OR last_observed_at <= ?"
     advance_monitor = monitor and snapshot_is_valid_monitor_baseline(snapshot)
+    curr_model = _normalized_model(getattr(snapshot, "scoring_model", None), SCORING_MODEL)
+    curr_feature_version = _snapshot_feature_version(
+        curr_model, getattr(snapshot, "drawdown_feature_version", None)
+    )
     monitor_columns = (
         "last_monitor_score = ?, last_monitor_level = ?, last_monitor_model = ?, "
+        "last_monitor_feature_version = ?, "
         if advance_monitor
         else ""
     )
@@ -1000,7 +1084,8 @@ def record_rule_evaluation(
         (
             snapshot.total_score,
             snapshot.level,
-            _normalized_model(getattr(snapshot, "scoring_model", None), SCORING_MODEL),
+            curr_model,
+            curr_feature_version or None,
         )
         if advance_monitor
         else ()
@@ -1058,10 +1143,16 @@ def should_send_opportunity_alert(
     previous_score = _float_or_none(rule["last_monitor_score"])
     previous_level = rule["last_monitor_level"]
     previous_model = _normalized_model(_row_value(rule, "last_monitor_model"))
+    previous_fv = _snapshot_feature_version(
+        previous_model, _row_value(rule, "last_monitor_feature_version")
+    )
     current_model = _normalized_model(getattr(snapshot, "scoring_model", None), SCORING_MODEL)
+    current_fv = _snapshot_feature_version(
+        current_model, getattr(snapshot, "drawdown_feature_version", None)
+    )
     if previous_score is None:
         return False, "below-threshold-or-no-baseline"
-    if previous_model != current_model:
+    if (previous_model, previous_fv) != (current_model, current_fv):
         return False, "model-baseline-reset"
     if snapshot.total_score < threshold:
         return False, "below-threshold-or-no-baseline"
@@ -1102,6 +1193,8 @@ def _snapshot_valuation_components_complete(snapshot: OpportunitySnapshot) -> bo
 
 
 def snapshot_risk_warning(snapshot: OpportunitySnapshot) -> Optional[str]:
+    if getattr(snapshot, "active_model_available", None) is False:
+        return None
     return assess_high_risk_warning(
         scoring_mode=snapshot.scoring_mode,
         technical_price_basis=snapshot.technical_price_basis,
@@ -1116,6 +1209,8 @@ def snapshot_risk_warning(snapshot: OpportunitySnapshot) -> Optional[str]:
 
 
 def snapshot_dca_action(snapshot: OpportunitySnapshot) -> str:
+    if getattr(snapshot, "active_model_available", None) is False:
+        return "数据降级/暂不建议"
     return recommend_dca_action(
         snapshot.level,
         scoring_mode=snapshot.scoring_mode,
@@ -1133,7 +1228,8 @@ def sort_briefing_rules(user_rules, snapshots: dict) -> list:
         if snap is None:
             return (2, 0.0, rule_id)
         degraded = (
-            snap.technical_price_basis == "unavailable"
+            getattr(snap, "active_model_available", None) is False
+            or snap.technical_price_basis == "unavailable"
             or snap.scoring_mode == "NONE"
             or snap.data_quality not in VALID_ADVICE_DATA_QUALITIES
         )
@@ -1191,6 +1287,9 @@ def smart_briefing_triggers(ordered_rules, snapshots: dict) -> tuple[bool, list[
         if snap is None:
             reasons.append(f"{rule['asset_code']} 查询失败")
             continue
+        if getattr(snap, "active_model_available", None) is False:
+            reasons.append(f"{snap.asset_code} 候选模型回撤数据不可用（降级）")
+            continue
         if snap.technical_price_basis != "qfq_realtime" or snap.data_quality in _ANOMALY_DATA_QUALITIES:
             displayed_quality = (
                 "DEGRADED" if snap.technical_price_basis == "unavailable" else snap.data_quality
@@ -1198,6 +1297,12 @@ def smart_briefing_triggers(ordered_rules, snapshots: dict) -> tuple[bool, list[
             reasons.append(
                 f"{snap.asset_code} 数据异常/降级（{_display_label(DATA_QUALITY_LABELS, displayed_quality)}）"
             )
+            continue
+        prev_model = _normalized_model(_row_value(rule, "last_monitor_model"))
+        curr_model = _normalized_model(getattr(snap, "scoring_model", None), SCORING_MODEL)
+        prev_fv = _snapshot_feature_version(prev_model, _row_value(rule, "last_monitor_feature_version"))
+        curr_fv = _snapshot_feature_version(curr_model, getattr(snap, "drawdown_feature_version", None))
+        if prev_model and (prev_model, prev_fv) != (curr_model, curr_fv):
             continue
         min_score = _float_or_none(_row_value(rule, "min_score"))
         if min_score is None:
@@ -1310,6 +1415,11 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         if snapshot.technical_price_basis == "unavailable"
         else ""
     )
+    if getattr(snapshot, "active_model_available", None) is False:
+        partial_warning += (
+            f"⚠️ <b>候选模型降级（{html.escape(str(snapshot.scoring_model))}）</b>\n"
+            "当前回撤参考数据不可用，下方 V2 评分仅作诊断展示，不作为操作建议。\n\n"
+        )
     price_lines = (
         f"当前价：{f(snapshot.spot_price if snapshot.spot_price is not None else snapshot.price, 3)}\n"
         if snapshot.technical_price_basis == "qfq_realtime"
@@ -1362,12 +1472,25 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         )
         + f"{rs_line}\n"
     )
+    cand_spec = DRAWDOWN_CANDIDATE_MODELS.get(_normalized_model(snapshot.scoring_model))
+    if (
+        cand_spec is not None
+        and snapshot.ma200_score is not None
+        and snapshot.drawdown_score is not None
+        and getattr(snapshot, "active_model_available", None) is not False
+    ):
+        long_term_breakdown = (
+            f"MA200：{snapshot.ma200_score:.1f} / {cand_spec['ma200_weight']:g}\n"
+            f"回撤分位：{snapshot.drawdown_score:.1f} / {cand_spec['dd_weight']:g}\n"
+        )
+    else:
+        long_term_breakdown = f"MA200：{score_ma200(snapshot.ma200_deviation):.0f} / 25\n"
     breakdown = (
         f"🧮 <b>评分明细</b>\n"
         f"股息率：{snapshot.dividend_yield_score:.0f} / 20\n"
         f"利差/比值：{snapshot.spread_score:.0f} / 15\n"
         f"PB 估值：{pb_score:.0f} / 10\n"
-        f"MA200：{score_ma200(snapshot.ma200_deviation):.0f} / 25\n"
+        f"{long_term_breakdown}"
         f"RSI14：{score_rsi14(snapshot.rsi14):.0f} / 20\n"
         f"交易拥挤度：{score_crowding(snapshot.crowding_ratio):.0f} / 10\n\n"
     )

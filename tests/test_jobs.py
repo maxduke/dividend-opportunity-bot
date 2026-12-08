@@ -930,3 +930,33 @@ def test_smart_briefing_never_triggers_on_shadow_alone(monkeypatch, mock_calenda
     should_send, reasons = smart_briefing_triggers(rules, {1: snap})
     assert should_send is False
     assert reasons == []
+
+
+def test_smart_briefing_suppresses_initial_model_transition_and_flags_unavailable_candidate():
+    from src.opportunity import OpportunitySnapshot, smart_briefing_triggers, sort_briefing_rules
+
+    now = datetime.fromisoformat("2026-12-04T14:50:00+08:00")
+    rules = [
+        {"id": 1, "asset_code": "515180", "min_score": 60, "last_monitor_model": "v2", "last_monitor_feature_version": None},
+        {"id": 2, "asset_code": "515450", "min_score": 60, "last_monitor_model": "v2_dd_15_10_v1", "last_monitor_feature_version": "dd_v1"},
+    ]
+    # Rule 1 transitioned v2 -> v2_dd_15_10_v1 with score >= 60: must suppress initial transition threshold trigger
+    s1 = OpportunitySnapshot(
+        1, "515180", "中证红利ETF", "000922", "中证红利", now.isoformat(),
+        scoring_model="v2_dd_15_10_v1", drawdown_feature_version="dd_v1",
+        active_model_available=True, valuation_score=32, total_score=70, level="MODERATE",
+        scoring_mode="PERCENTILE", data_quality="OK", technical_price_basis="qfq_realtime",
+    )
+    # Rule 2 has active_model_available=False: treated as degraded
+    s2 = OpportunitySnapshot(
+        2, "515450", "标普红利50ETF", "SPCLLHCP", "标普红利50", now.isoformat(),
+        scoring_model="v2_dd_15_10_v1", drawdown_feature_version="dd_v1",
+        active_model_available=False, valuation_score=32, total_score=75, level="STRONG",
+        scoring_mode="PERCENTILE", data_quality="OK", technical_price_basis="qfq_realtime",
+    )
+    ordered = sort_briefing_rules(rules, {1: s1, 2: s2})
+    assert [r["id"] for r in ordered] == [1, 2]
+    should_send, reasons = smart_briefing_triggers(rules, {1: s1, 2: s2})
+    assert should_send is True
+    assert len(reasons) == 1
+    assert "515450 候选模型回撤数据不可用" in reasons[0]
