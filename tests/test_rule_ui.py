@@ -435,3 +435,39 @@ def test_summary_marks_partial_technical_score():
     value.technical_price_basis = 'unavailable'
     text = rule_ui.summary(value)
     assert '部分评分' in text and '不包含 MA200' in text
+
+
+def test_persisted_drawdown_snapshot_renders_without_refetch_and_legacy_renders_safely(rules_db):
+    snap = snapshot(rid=1, score=66)
+    snap.current_drawdown_60 = 0.062
+    snap.current_drawdown_120 = 0.104
+    snap.drawdown_52w = 0.150
+    snap.max_drawdown_3y = 0.273
+    snap.max_drawdown_3y_peak_date = '2024-02-05'
+    snap.max_drawdown_3y_trough_date = '2024-09-10'
+    snap.drawdown_percentile_252 = 0.88
+    snap.drawdown_ref_count = 756
+    snap.drawdown_asof_date = '2026-09-10'
+    snap.drawdown_mdd_asof_date = '2026-09-09'
+    snap.drawdown_price_basis = 'qfq_history_close'
+    snap.drawdown_status = 'MATURE_FULL'
+    snap.shadow_model_id = 'v2_dd_15_10_v1'
+    snap.shadow_total_score = 70.0
+    snap.shadow_level = 'MODERATE'
+    sid = save_opportunity_snapshot(snap, critical=True)
+
+    update = callback(f'op:9:details:{sid}')
+    asyncio.run(rule_ui.rule_callback(update, SimpleNamespace()))
+    rendered = update.callback_query.message.reply_html.await_args.args[0]
+    assert '回撤与风险（研究指标）' in rendered
+    assert '27.3%' in rendered
+    assert '88%' in rendered
+    assert '仅验证，不作为操作信号' in rendered
+
+    # Legacy snapshot (NULL drawdown fields) renders cleanly without error or fake 0s.
+    legacy_sid = save_opportunity_snapshot(snapshot(rid=1, score=62), critical=True)
+    update2 = callback(f'op:9:details:{legacy_sid}')
+    asyncio.run(rule_ui.rule_callback(update2, SimpleNamespace()))
+    legacy_rendered = update2.callback_query.message.reply_html.await_args.args[0]
+    assert '回撤与风险（研究指标）' not in legacy_rendered
+    assert '62 / 100' in legacy_rendered

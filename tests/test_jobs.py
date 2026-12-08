@@ -867,3 +867,66 @@ def test_smart_briefing_pushes_on_threshold_hit_or_data_anomaly(monkeypatch, moc
     assert "008163 达到补仓阈值（74 ≥ 72）" in text
     assert "515180 数据异常/降级（估值过期）" in text
     assert "515100 查询失败" in text
+
+
+def test_load_opportunity_history_cost_control_with_drawdown_flags(monkeypatch):
+    from src import jobs
+    from src.market import CHINA_CALENDAR
+
+    now = datetime.fromisoformat("2026-12-04T14:50:00+08:00")
+    dates = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2020-01-01", end_date="2026-12-04")]
+    long_df = pd.DataFrame({"收盘": [1.5] * 1100}, index=pd.DatetimeIndex(dates[-1100:]))
+    long_df.attrs.update(technical_history_days=1800, price_basis="qfq", price_basis_asof="2026-12-04")
+    short_df = pd.DataFrame({"收盘": [1.5] * 300}, index=pd.DatetimeIndex(dates[-300:]))
+    short_df.attrs.update(technical_history_days=550, price_basis="qfq", price_basis_asof="2026-12-04")
+
+    # 1. Diagnostics disabled: zero calls to get_long_history_data_cached.
+    long_fetch = AsyncMock(return_value=long_df)
+    short_fetch = AsyncMock(return_value=short_df)
+    monkeypatch.setattr(jobs, "ENABLE_DRAWDOWN_DIAGNOSTICS", False)
+    monkeypatch.setattr(jobs, "get_long_history_data_cached", long_fetch)
+    monkeypatch.setattr(jobs, "get_history_data_cached", short_fetch)
+
+    asyncio.run(jobs._load_opportunity_history(SimpleNamespace(bot_data={}), ["515450"], now))
+    long_fetch.assert_not_awaited()
+    short_fetch.assert_awaited_once()
+
+    # 2. Diagnostics enabled & long fetch succeeds (populating short cache): zero redundant short fetch.
+    from src import data_fetcher
+    ctx = SimpleNamespace(bot_data={})
+
+    async def fake_long(context, code, days, ts):
+        context.bot_data.setdefault(data_fetcher.KEY_LONG_HIST_CACHE, {})[code] = long_df
+        context.bot_data.setdefault(data_fetcher.KEY_HIST_CACHE, {})[code] = long_df
+        return long_df
+
+    long_fetch2 = AsyncMock(side_effect=fake_long)
+    short_fetch2 = AsyncMock(side_effect=AssertionError("short fetch should not run when long populated short cache"))
+    monkeypatch.setattr(jobs, "ENABLE_DRAWDOWN_DIAGNOSTICS", True)
+    monkeypatch.setattr(jobs, "get_long_history_data_cached", long_fetch2)
+    monkeypatch.setattr(jobs, "get_history_data_cached", short_fetch2)
+
+    cache = asyncio.run(jobs._load_opportunity_history(ctx, ["515450"], now))
+    assert cache["515450"] is long_df
+    long_fetch2.assert_awaited_once()
+    short_fetch2.assert_not_awaited()
+
+
+def test_smart_briefing_never_triggers_on_shadow_alone(monkeypatch, mock_calendar_preload):
+    from src import jobs
+    from src.opportunity import OpportunitySnapshot, smart_briefing_triggers
+
+    now = datetime.fromisoformat("2026-12-04T14:50:00+08:00")
+    rules = [{"id": 1, "asset_code": "515180", "min_score": 60}]
+    # V2 is 55 (< 60), while shadow is 75 (>= 60) and drawdown is mature at 96%.
+    snap = OpportunitySnapshot(
+        1, "515180", "中证红利ETF", "000922", "中证红利", now.isoformat(),
+        valuation_score=30, total_score=55, level="WATCH",
+        scoring_mode="PERCENTILE", data_quality="OK",
+        technical_price_basis="qfq_realtime",
+        drawdown_status="MATURE_FULL", drawdown_percentile_252=0.96,
+        shadow_model_id="v2_dd_15_10_v1", shadow_total_score=75.0, shadow_level="STRONG",
+    )
+    should_send, reasons = smart_briefing_triggers(rules, {1: snap})
+    assert should_send is False
+    assert reasons == []

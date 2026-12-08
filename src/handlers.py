@@ -33,6 +33,8 @@ from .config import (
     KEY_CACHE_DATE,
     KEY_HIST_CACHE,
     KEY_HIST_FAILURE_CACHE,
+    KEY_LONG_HIST_CACHE,
+    KEY_LONG_HIST_FAILURE_CACHE,
     KEY_QUOTE_FAILURE_COUNTS,
     KEY_QUOTE_FAILURE_NOTIFIED,
     OPPORTUNITY_ALERT_THRESHOLD,
@@ -840,6 +842,8 @@ async def _proxy_status_command(update, context, args, work=None):
 async def refresh_cache_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.bot_data[KEY_HIST_CACHE] = {}
     context.bot_data[KEY_HIST_FAILURE_CACHE] = {}
+    context.bot_data[KEY_LONG_HIST_CACHE] = {}
+    context.bot_data[KEY_LONG_HIST_FAILURE_CACHE] = {}
     context.bot_data[KEY_BROAD_MARKET_CACHE] = {}
     context.bot_data[KEY_BROAD_MARKET_FAILURE_AT] = {}
     context.bot_data[KEY_CACHE_DATE] = None

@@ -1137,3 +1137,77 @@ def test_history_request_spanning_close_uses_request_start_timestamp(monkeypatch
     assert snap.crowding_ratio == pytest.approx(1.63)
     assert snap.crowding_level == "OVERHEATED"
     assert snap.level == "MODERATE"
+
+
+def test_phase1_drawdown_diagnostics_and_shadow_do_not_alter_v2(monkeypatch, mock_calendar_preload):
+    from src import opportunity
+    from src.data_fetcher import RealtimeQuote
+    from src.market import CHINA_CALENDAR
+
+    xshg_days = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2020-01-01", end_date="2026-12-04")]
+    dates = xshg_days[-1020:]
+    # Price peaks at 1.20 then settles at 1.00 (drawdown > 0, MA200 deviation < 0)
+    closes = [1.00] * 700 + [1.20] * 120 + [1.00] * 200
+    hist_df = pd.DataFrame(
+        {"收盘": closes, "成交额": [100.0] * 1020},
+        index=pd.DatetimeIndex(dates),
+    )
+    hist_df.attrs.update(
+        price_basis="qfq",
+        price_basis_asof="2026-12-04",
+        technical_history_days=1800,
+    )
+    now_ts = datetime(2026, 12, 4, 14, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+    val_date = dates[-1].isoformat()
+    valuation = {
+        "valuation_date": val_date,
+        "benchmark_name": "中证红利",
+        "pe1": 8.0,
+        "pe2": 8.0,
+        "pb": 0.85,
+        "dividend_yield1": 5.2,
+        "dividend_yield2": 5.2,
+    }
+    bond = {"yield_date": val_date, "cn10y": 1.8, "source": "chinabond"}
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922")
+
+    monkeypatch.setattr(opportunity, "_now", lambda: now_ts)
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=valuation))
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond))
+    monkeypatch.setattr(opportunity, "get_valuation_history", lambda *args: [])
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond])
+    monkeypatch.setattr(opportunity, "trading_sessions_elapsed", lambda *args: 0)
+
+    # 1. Flags off: V2 baseline, drawdown columns remain None, detail has no research section.
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", False)
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_SHADOW", False)
+    snap_off = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=RealtimeQuote(0.95, now_ts), hist_df=hist_df)
+    )
+    assert snap_off.drawdown_status is None
+    assert snap_off.shadow_total_score is None
+    assert "回撤与风险（研究指标）" not in format_opportunity_detail(snap_off)
+
+    # 2. Flags on: V2 outputs strictly identical; drawdown diagnostics & shadow populated.
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", True)
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_SHADOW", True)
+    snap_on = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=RealtimeQuote(0.95, now_ts), hist_df=hist_df)
+    )
+    assert snap_on.total_score == snap_off.total_score
+    assert snap_on.level == snap_off.level
+    assert snap_on.scoring_model == "v2"
+    assert snap_on.data_quality == snap_off.data_quality
+    assert snap_on.drawdown_status == "MATURE_FULL"
+    assert snap_on.drawdown_ref_count == 756
+    assert snap_on.drawdown_52w == pytest.approx(snap_off.drawdown_52w)
+    assert snap_on.max_drawdown_3y == pytest.approx(1.0 - 1.00 / 1.20)
+    assert snap_on.drawdown_mdd_asof_date == dates[-2].isoformat()
+    assert snap_on.shadow_model_id == "v2_dd_15_10_v1"
+    assert snap_on.shadow_total_score is not None
+    assert snap_on.shadow_level is not None
+
+    detail = format_opportunity_detail(snap_on)
+    assert "回撤与风险（研究指标）" in detail
+    assert "近3年历史最大回撤" in detail
+    assert "仅验证，不作为操作信号" in detail

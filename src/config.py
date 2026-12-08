@@ -85,6 +85,9 @@ RSI_LABEL = f"RSI{RSI_PERIOD}"
 # correctness invariant, not an end-user scoring switch.
 PRICE_ADJUSTMENT = 'qfq'
 TECHNICAL_HISTORY_DAYS = _parse_int('TECHNICAL_HISTORY_DAYS', 550)
+ENABLE_DRAWDOWN_DIAGNOSTICS = _parse_bool('ENABLE_DRAWDOWN_DIAGNOSTICS', False)
+ENABLE_DRAWDOWN_SHADOW = _parse_bool('ENABLE_DRAWDOWN_SHADOW', False)
+DRAWDOWN_HISTORY_DAYS = _parse_int('DRAWDOWN_HISTORY_DAYS', 1800)
 ENABLE_INTRADAY_MONITOR = _parse_bool('ENABLE_INTRADAY_MONITOR')
 VALUATION_CACHE_HOURS = _parse_float('VALUATION_CACHE_HOURS', 12.0)
 BOND_CACHE_HOURS = _parse_float('BOND_CACHE_HOURS', 12.0)
@@ -124,9 +127,11 @@ AKSHARE_PROXY_LOW_BALANCE_THRESHOLD = _parse_float('AKSHARE_PROXY_LOW_BALANCE_TH
 
 # --- 应用内常量 ---
 KEY_HIST_CACHE = 'hist_data_cache'
+KEY_LONG_HIST_CACHE = 'long_hist_data_cache'
 KEY_NAME_CACHE = 'name_cache'
 KEY_CACHE_DATE = 'cache_date'
 KEY_HIST_FAILURE_CACHE = 'hist_failure_cache'
+KEY_LONG_HIST_FAILURE_CACHE = 'long_hist_failure_cache'
 KEY_BROAD_MARKET_CACHE = 'broad_market_cache'
 KEY_BROAD_MARKET_FAILURE_AT = 'broad_market_failure_at'
 KEY_QUOTE_FAILURE_COUNTS = 'quote_failure_counts'
@@ -156,6 +161,13 @@ DATA_QUALITY_LABELS = {
     'BOND_YIELD_UNAVAILABLE': '国债收益率不可用',
     'INSUFFICIENT_TECHNICAL_HISTORY': '技术历史数据不足',
     'INSUFFICIENT_VALUATION_HISTORY': '估值历史数据不足',
+}
+DRAWDOWN_STATUS_LABELS = {
+    'MATURE_FULL': '完整参考（3年）',
+    'MATURE_PARTIAL': '部分参考（2年+）',
+    'INSUFFICIENT_HISTORY': '暂无（历史不足）',
+    'INVALID_DATA': '暂无（数据异常）',
+    'UNAVAILABLE': '暂无',
 }
 TECHNICAL_BASIS_LABELS = {
     'unavailable': '不可用',
@@ -222,6 +234,12 @@ def validate_config():
         errors.append(
             f"TECHNICAL_HISTORY_DAYS({TECHNICAL_HISTORY_DAYS}) 必须 > RSI_PERIOD({RSI_PERIOD})"
         )
+    if DRAWDOWN_HISTORY_DAYS < max(TECHNICAL_HISTORY_DAYS, 1000):
+        errors.append(
+            f"DRAWDOWN_HISTORY_DAYS({DRAWDOWN_HISTORY_DAYS}) 必须 >= max(TECHNICAL_HISTORY_DAYS, 1000)"
+        )
+    if ENABLE_DRAWDOWN_SHADOW and not ENABLE_DRAWDOWN_DIAGNOSTICS:
+        errors.append("ENABLE_DRAWDOWN_SHADOW=true 时必须同时启用 ENABLE_DRAWDOWN_DIAGNOSTICS=true")
     if VALUATION_CACHE_HOURS <= 0:
         errors.append(f"VALUATION_CACHE_HOURS 必须 > 0，当前值: {VALUATION_CACHE_HOURS}")
     if BOND_CACHE_HOURS <= 0:
@@ -322,6 +340,11 @@ def log_config():
     logger.info("--- 机器人配置 ---")
     logger.info(f"RSI 周期: {RSI_PERIOD}")
     logger.info(f"技术指标历史数据天数: {TECHNICAL_HISTORY_DAYS}")
+    logger.info(
+        f"回撤诊断: {'开启' if ENABLE_DRAWDOWN_DIAGNOSTICS else '关闭'}，"
+        f"回撤影子评分: {'开启' if ENABLE_DRAWDOWN_SHADOW else '关闭'}，"
+        f"长历史天数: {DRAWDOWN_HISTORY_DAYS}"
+    )
     logger.info(f"价格复权: {PRICE_ADJUSTMENT}")
     logger.info(f"检查间隔: {CHECK_INTERVAL_SECONDS}秒")
     logger.info(f"数据库文件: {DB_FILE}")

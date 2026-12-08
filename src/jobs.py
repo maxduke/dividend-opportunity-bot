@@ -26,6 +26,9 @@ from .config import (
     BRIEFING_SMART,
     CROWDING_LEVEL_LABELS,
     DATA_QUALITY_LABELS,
+    DRAWDOWN_HISTORY_DAYS,
+    DRAWDOWN_STATUS_LABELS,
+    ENABLE_DRAWDOWN_DIAGNOSTICS,
     ENABLE_INTRADAY_MONITOR,
     HIGH_RISK_WARNING_LABELS,
     OPPORTUNITY_LEVEL_LABELS,
@@ -37,7 +40,10 @@ from .data_fetcher import (
     _fetch_all_realtime_quotes,
     ensure_daily_history_cache,
     get_history_data_cached,
+    get_long_history_data_cached,
     history_failure_is_fresh,
+    long_history_failure_is_fresh,
+    long_history_is_usable,
     runtime_history_is_usable,
 )
 from .database import db_execute, rule_is_current
@@ -115,6 +121,19 @@ async def _warn_if_calendar_unavailable(context, now, grace=timedelta(0)):
 async def _load_opportunity_history(context, codes, now):
     """Populate one shared qfq history cache, respecting failure cooldowns."""
     cache = ensure_daily_history_cache(context, now)
+    if ENABLE_DRAWDOWN_DIAGNOSTICS:
+        long_cache = context.bot_data.setdefault("long_hist_data_cache", {})
+        long_missing = [
+            code for code in codes
+            if not long_history_is_usable(long_cache.get(code), DRAWDOWN_HISTORY_DAYS, now)
+            and not long_history_failure_is_fresh(context, code, now)
+        ]
+        for index, code in enumerate(long_missing):
+            if index and REQUEST_INTERVAL_SECONDS > 0:
+                await asyncio.sleep(REQUEST_INTERVAL_SECONDS)
+            logger.debug("正在获取 %s 的扩展 qfq 长历史数据...", code)
+            await get_long_history_data_cached(context, code, DRAWDOWN_HISTORY_DAYS, now)
+
     missing = [
         code for code in codes
         if not runtime_history_is_usable(cache.get(code), TECHNICAL_HISTORY_DAYS, now)
@@ -431,6 +450,18 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
             if getattr(snapshot, "crowding_ratio", None) is not None:
                 c_label = CROWDING_LEVEL_LABELS.get(snapshot.crowding_level, snapshot.crowding_level or "暂无")
                 extra_lines += f"  拥挤度：{snapshot.crowding_ratio:.2f}x（{html.escape(c_label)}）\n"
+            if getattr(snapshot, "drawdown_status", None) is not None:
+                dd_q = getattr(snapshot, "drawdown_percentile_252", None)
+                dd_252 = getattr(snapshot, "drawdown_52w", None)
+                dd_mdd = getattr(snapshot, "max_drawdown_3y", None)
+                if dd_q is not None and dd_252 is not None:
+                    mdd_part = f" | 近3年最大 {dd_mdd * 100:.1f}%" if dd_mdd is not None else ""
+                    extra_lines += (
+                        f"  回撤(研究)：252日 {dd_252 * 100:.1f}%（分位 {dd_q * 100:.0f}%）{mdd_part}\n"
+                    )
+                else:
+                    dd_label = DRAWDOWN_STATUS_LABELS.get(snapshot.drawdown_status, snapshot.drawdown_status)
+                    extra_lines += f"  回撤(研究)：{html.escape(dd_label)}\n"
             message += (
                 f"{level_icon(snapshot.level)} <b>{html.escape(snapshot.asset_name)}</b> ({snapshot.asset_code}){proxy_suffix}\n"
                 f"  评分：<b>{snapshot.total_score:.0f}</b> | 等级：{OPPORTUNITY_LEVEL_LABELS.get(snapshot.level, snapshot.level)}\n"

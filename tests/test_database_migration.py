@@ -105,7 +105,37 @@ def test_legacy_database_migration_is_non_destructive(monkeypatch, tmp_path):
         "relative_strength_60d",
         "score_delta",
         "score_delta_reason",
+        "current_drawdown_60",
+        "current_drawdown_120",
+        "max_drawdown_3y",
+        "max_drawdown_3y_peak_date",
+        "max_drawdown_3y_trough_date",
+        "max_drawdown_5y",
+        "drawdown_percentile_252",
+        "drawdown_ref_count",
+        "drawdown_ref_start",
+        "drawdown_ref_end",
+        "drawdown_asof_date",
+        "drawdown_mdd_asof_date",
+        "drawdown_price_basis",
+        "drawdown_status",
+        "drawdown_reason",
+        "drawdown_feature_version",
+        "shadow_model_id",
+        "shadow_ma200_score",
+        "shadow_drawdown_score",
+        "shadow_total_score",
+        "shadow_level",
+        "shadow_reason",
     } <= snapshot_columns
+    # Idempotent re-init preserves legacy rows with NULL drawdown columns.
+    database.db_init()
+    legacy_row = database.db_execute(
+        "SELECT drawdown_status, shadow_total_score FROM opportunity_snapshots WHERE id = 7",
+        fetchone=True,
+    )
+    assert legacy_row["drawdown_status"] is None
+    assert legacy_row["shadow_total_score"] is None
 
 
 def test_existing_opportunity_rule_baseline_is_migrated_once(monkeypatch, tmp_path):

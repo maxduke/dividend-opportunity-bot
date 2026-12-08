@@ -19,6 +19,9 @@ import pytest
         ("DAILY_BRIEFING_TIMES", "a:b"),
         ("BROAD_MARKET_SYMBOL", ""),
         ("MIN_VALUATION_SCORE_FOR_OPPORTUNITY", "46"),
+        ("ENABLE_DRAWDOWN_DIAGNOSTICS", "maybe"),
+        ("ENABLE_DRAWDOWN_SHADOW", "true"),
+        ("DRAWDOWN_HISTORY_DAYS", "500"),
     ],
 )
 def test_invalid_config_is_reported_without_traceback(name, value):
@@ -64,6 +67,27 @@ def test_valid_briefing_times_are_accepted(briefing_times):
     assert result.returncode == 0, result.stderr
 
 
+def test_drawdown_diagnostics_and_shadow_together_pass_validation():
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "TELEGRAM_TOKEN": "test-token",
+            "ADMIN_USER_ID": "12345",
+            "ENABLE_DRAWDOWN_DIAGNOSTICS": "true",
+            "ENABLE_DRAWDOWN_SHADOW": "true",
+            "DRAWDOWN_HISTORY_DAYS": "1800",
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from src.config import validate_config; validate_config()"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("model", ["v1", "v2", "V2"])
 def test_legacy_scoring_model_env_is_ignored_without_error(model):
     environment = os.environ.copy()
@@ -82,4 +106,25 @@ def test_legacy_scoring_model_env_is_ignored_without_error(model):
         check=False,
     )
 
+    assert result.returncode == 0, result.stderr
+
+
+def test_drawdown_diagnostics_and_shadow_together_pass_validation():
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "TELEGRAM_TOKEN": "test-token",
+            "ADMIN_USER_ID": "12345",
+            "ENABLE_DRAWDOWN_DIAGNOSTICS": "true",
+            "ENABLE_DRAWDOWN_SHADOW": "true",
+            "DRAWDOWN_HISTORY_DAYS": "1800",
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from src.config import validate_config; validate_config()"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert result.returncode == 0, result.stderr

@@ -16,8 +16,13 @@ from .config import (
     CROWDING_LEVEL_LABELS,
     CSI_DIVIDEND_YIELD_FIELD,
     DATA_QUALITY_LABELS,
+    DRAWDOWN_HISTORY_DAYS,
+    DRAWDOWN_STATUS_LABELS,
+    ENABLE_DRAWDOWN_DIAGNOSTICS,
+    ENABLE_DRAWDOWN_SHADOW,
     HIGH_RISK_WARNING_LABELS,
     KEY_HIST_CACHE,
+    KEY_LONG_HIST_CACHE,
     MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
     OPPORTUNITY_ALERT_COOLDOWN_MINUTES,
     OPPORTUNITY_ALERT_THRESHOLD,
@@ -40,10 +45,18 @@ from .data_fetcher import (
     calculate_rsi,
     calculate_rsi_wilder,
     get_history_data_cached,
+    get_long_history_data_cached,
+    history_dates_are_current,
+    long_history_is_usable,
     runtime_history_is_usable,
 )
 from . import database
 from .database import db_execute
+from .drawdown import (
+    DrawdownFeatures,
+    build_drawdown_features,
+    evaluate_drawdown_candidate,
+)
 from .market import ensure_trade_days_loaded, trading_sessions_elapsed
 from .presets import resolve_pricing_asset_code
 from .metrics import (
@@ -72,7 +85,7 @@ from .metrics import (
     total_score,
     valid_close_count,
 )
-from .scoring_config import CROWDING_OVERHEAT_THRESHOLD
+from .scoring_config import CROWDING_OVERHEAT_THRESHOLD, DRAWDOWN_SHADOW_MODEL_ID
 from .utils import split_message
 from .valuation_fetcher import (
     BondCurve,
@@ -140,6 +153,28 @@ class OpportunitySnapshot:
     crowding_score: float = 0
     score_delta: Optional[float] = None
     score_delta_reason: Optional[str] = None
+    current_drawdown_60: Optional[float] = None
+    current_drawdown_120: Optional[float] = None
+    max_drawdown_3y: Optional[float] = None
+    max_drawdown_3y_peak_date: Optional[str] = None
+    max_drawdown_3y_trough_date: Optional[str] = None
+    max_drawdown_5y: Optional[float] = None
+    drawdown_percentile_252: Optional[float] = None
+    drawdown_ref_count: Optional[int] = None
+    drawdown_ref_start: Optional[str] = None
+    drawdown_ref_end: Optional[str] = None
+    drawdown_asof_date: Optional[str] = None
+    drawdown_mdd_asof_date: Optional[str] = None
+    drawdown_price_basis: Optional[str] = None
+    drawdown_status: Optional[str] = None
+    drawdown_reason: Optional[str] = None
+    drawdown_feature_version: Optional[str] = None
+    shadow_model_id: Optional[str] = None
+    shadow_ma200_score: Optional[float] = None
+    shadow_drawdown_score: Optional[float] = None
+    shadow_total_score: Optional[float] = None
+    shadow_level: Optional[str] = None
+    shadow_reason: Optional[str] = None
 
 
 def _now() -> datetime:
@@ -340,6 +375,7 @@ async def evaluate_opportunity(
     fetch_quote: bool = True,
     market_df=None,
     previous_snapshot=None,
+    long_hist_df=None,
 ) -> OpportunitySnapshot:
     """Evaluate one rule; network data is supplied by shared caches where possible."""
     now = _now()
@@ -605,6 +641,82 @@ async def evaluate_opportunity(
     if cn10y_source == "sina":
         notes.append("中国十年期国债数据来源：Sina 回退源")
 
+    dd_features: Optional[DrawdownFeatures] = None
+    shadow_result = None
+    if ENABLE_DRAWDOWN_DIAGNOSTICS:
+        dd_frame = long_hist_df
+        if dd_frame is None:
+            if supplied_history:
+                dd_frame = hist_df
+            else:
+                long_cache = bot_data.get(KEY_LONG_HIST_CACHE, {})
+                cached_long = long_cache.get(pricing_code)
+                if long_history_is_usable(cached_long, DRAWDOWN_HISTORY_DAYS, now):
+                    dd_frame = cached_long
+                else:
+                    dd_frame = await get_long_history_data_cached(
+                        context, pricing_code, DRAWDOWN_HISTORY_DAYS, now
+                    )
+
+        if not technical_basis_available:
+            dd_features = DrawdownFeatures(
+                drawdown_price_basis=technical_price_basis,
+                drawdown_status="UNAVAILABLE",
+                drawdown_reason="technical-basis-unavailable",
+            )
+        elif dd_frame is None or dd_frame.empty or "收盘" not in dd_frame.columns:
+            dd_features = DrawdownFeatures(
+                drawdown_price_basis=technical_price_basis,
+                drawdown_status="UNAVAILABLE",
+                drawdown_reason="long-history-unavailable",
+            )
+        elif dd_frame.attrs.get("price_basis") != "qfq" or (
+            long_hist_df is None
+            and not supplied_history
+            and not history_dates_are_current(dd_frame, now)
+        ):
+            dd_features = DrawdownFeatures(
+                drawdown_price_basis=technical_price_basis,
+                drawdown_status="UNAVAILABLE",
+                drawdown_reason="long-history-basis-or-date-invalid",
+            )
+        else:
+            dd_closes = pd.to_numeric(dd_frame["收盘"], errors="coerce")
+            dd_dates = pd.to_datetime(dd_frame.index, errors="coerce")
+            if getattr(dd_dates, "tz", None) is not None:
+                dd_dates = dd_dates.tz_convert(SHANGHAI_TZ)
+            parsed_dd_dates = [ts.date() if pd.notna(ts) else None for ts in dd_dates]
+            dd_features = build_drawdown_features(
+                parsed_dd_dates,
+                dd_closes.tolist(),
+                current_price=current_price,
+                current_date=indicator_series.price_date,
+                is_intraday=indicator_series.spot_used,
+                price_basis=technical_price_basis,
+                asof_date=indicator_series.price_date,
+                check_calendar_gaps=True,
+                require_completed_window=True,
+            )
+
+        if ENABLE_DRAWDOWN_SHADOW:
+            shadow_result = evaluate_drawdown_candidate(
+                model_id=DRAWDOWN_SHADOW_MODEL_ID,
+                technical_basis_available=technical_basis_available,
+                valuation_score=valuation_score,
+                ma200_deviation=ma_deviation,
+                tactical_score=tactical_score,
+                crowding_score=crowding_score,
+                drawdown_features=dd_features,
+                valuation_available=valuation_available,
+                stale_valuation=stale,
+                min_valuation_score=MIN_VALUATION_SCORE_FOR_OPPORTUNITY,
+                scoring_mode=scoring_mode,
+                crowding_ratio=crowding_ratio,
+            )
+
+    def _iso_or_none(value: Optional[date]) -> Optional[str]:
+        return value.isoformat() if isinstance(value, date) else None
+
     snapshot = OpportunitySnapshot(
         rule_id=int(rule["id"]),
         asset_code=asset_code,
@@ -656,6 +768,28 @@ async def evaluate_opportunity(
         crowding_level=crowding_level,
         relative_strength_60d=relative_strength_60d,
         crowding_score=crowding_score,
+        current_drawdown_60=dd_features.current_drawdown_60 if dd_features else None,
+        current_drawdown_120=dd_features.current_drawdown_120 if dd_features else None,
+        max_drawdown_3y=dd_features.max_drawdown_3y if dd_features else None,
+        max_drawdown_3y_peak_date=_iso_or_none(dd_features.max_drawdown_3y_peak_date) if dd_features else None,
+        max_drawdown_3y_trough_date=_iso_or_none(dd_features.max_drawdown_3y_trough_date) if dd_features else None,
+        max_drawdown_5y=dd_features.max_drawdown_5y if dd_features else None,
+        drawdown_percentile_252=dd_features.drawdown_percentile_252 if dd_features else None,
+        drawdown_ref_count=dd_features.drawdown_ref_count if dd_features else None,
+        drawdown_ref_start=_iso_or_none(dd_features.drawdown_ref_start) if dd_features else None,
+        drawdown_ref_end=_iso_or_none(dd_features.drawdown_ref_end) if dd_features else None,
+        drawdown_asof_date=_iso_or_none(dd_features.drawdown_asof_date) if dd_features else None,
+        drawdown_mdd_asof_date=_iso_or_none(dd_features.drawdown_mdd_asof_date) if dd_features else None,
+        drawdown_price_basis=dd_features.drawdown_price_basis if dd_features else None,
+        drawdown_status=dd_features.drawdown_status if dd_features else None,
+        drawdown_reason=dd_features.drawdown_reason if dd_features else None,
+        drawdown_feature_version=dd_features.drawdown_feature_version if dd_features else None,
+        shadow_model_id=shadow_result.model_id if shadow_result else None,
+        shadow_ma200_score=shadow_result.ma200_score if shadow_result else None,
+        shadow_drawdown_score=shadow_result.drawdown_score if shadow_result else None,
+        shadow_total_score=shadow_result.total_score if shadow_result else None,
+        shadow_level=shadow_result.level if shadow_result else None,
+        shadow_reason=shadow_result.reason if shadow_result else None,
     )
     if previous_snapshot is None and int(rule["id"]) > 0 and database._conn is not None:
         try:
@@ -755,8 +889,15 @@ def save_opportunity_snapshot(
             dividend_bond_ratio, pe_percentile, pb_percentile, rsi14,
             ma60_deviation, crowding_ratio, crowding_level,
             relative_strength_60d, score_delta, score_delta_reason,
+            current_drawdown_60, current_drawdown_120, max_drawdown_3y,
+            max_drawdown_3y_peak_date, max_drawdown_3y_trough_date, max_drawdown_5y,
+            drawdown_percentile_252, drawdown_ref_count, drawdown_ref_start,
+            drawdown_ref_end, drawdown_asof_date, drawdown_mdd_asof_date,
+            drawdown_price_basis, drawdown_status, drawdown_reason,
+            drawdown_feature_version, shadow_model_id, shadow_ma200_score,
+            shadow_drawdown_score, shadow_total_score, shadow_level, shadow_reason,
             alert_sent, spot_price
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             snapshot.rule_id,
@@ -805,6 +946,28 @@ def save_opportunity_snapshot(
             snapshot.relative_strength_60d,
             snapshot.score_delta,
             snapshot.score_delta_reason,
+            snapshot.current_drawdown_60,
+            snapshot.current_drawdown_120,
+            snapshot.max_drawdown_3y,
+            snapshot.max_drawdown_3y_peak_date,
+            snapshot.max_drawdown_3y_trough_date,
+            snapshot.max_drawdown_5y,
+            snapshot.drawdown_percentile_252,
+            snapshot.drawdown_ref_count,
+            snapshot.drawdown_ref_start,
+            snapshot.drawdown_ref_end,
+            snapshot.drawdown_asof_date,
+            snapshot.drawdown_mdd_asof_date,
+            snapshot.drawdown_price_basis,
+            snapshot.drawdown_status,
+            snapshot.drawdown_reason,
+            snapshot.drawdown_feature_version,
+            snapshot.shadow_model_id,
+            snapshot.shadow_ma200_score,
+            snapshot.shadow_drawdown_score,
+            snapshot.shadow_total_score,
+            snapshot.shadow_level,
+            snapshot.shadow_reason,
             int(alert_sent),
             snapshot.spot_price,
         ),
@@ -1046,6 +1209,83 @@ def smart_briefing_triggers(ordered_rules, snapshots: dict) -> tuple[bool, list[
     return bool(reasons), reasons
 
 
+def _format_drawdown_diagnostic_section(snapshot: OpportunitySnapshot) -> str:
+    """Format Phase 1 drawdown & shadow diagnostics without altering V2 scoring UI."""
+    status = getattr(snapshot, "drawdown_status", None)
+    if not status:
+        return ""
+
+    def pct(value: Optional[float], digits: int = 1) -> str:
+        return "暂无" if value is None else f"{float(value) * 100:.{digits}f}%"
+
+    cd60 = pct(getattr(snapshot, "current_drawdown_60", None))
+    cd120 = pct(getattr(snapshot, "current_drawdown_120", None))
+    cd252_val = getattr(snapshot, "current_drawdown_252", None)
+    if cd252_val is None:
+        cd252_val = getattr(snapshot, "drawdown_52w", None)
+    cd252 = pct(cd252_val)
+
+    mdd_3y = getattr(snapshot, "max_drawdown_3y", None)
+    mdd_asof = getattr(snapshot, "drawdown_mdd_asof_date", None)
+    peak_d = getattr(snapshot, "max_drawdown_3y_peak_date", None)
+    trough_d = getattr(snapshot, "max_drawdown_3y_trough_date", None)
+    if mdd_3y is not None:
+        span_note = f"{peak_d} → {trough_d}；" if peak_d and trough_d else ""
+        asof_note = f"截至 {html.escape(mdd_asof)} 上一有效收盘" if mdd_asof else "截至上一有效收盘"
+        mdd_line = f"近3年历史最大回撤：{float(mdd_3y) * 100:.1f}%（{span_note}{asof_note}，仅作历史风险参考）\n"
+    else:
+        mdd_line = "近3年历史最大回撤：暂无（历史不足）\n"
+
+    q_val = getattr(snapshot, "drawdown_percentile_252", None)
+    ref_count = getattr(snapshot, "drawdown_ref_count", None)
+    if q_val is not None and status in {"MATURE_FULL", "MATURE_PARTIAL"}:
+        prefix = "部分参考；" if status == "MATURE_PARTIAL" else ""
+        obs_text = f"{ref_count}个历史观测；含252日预热" if ref_count is not None else "含252日预热"
+        pct_line = f"252日回撤历史分位：{float(q_val) * 100:.0f}%（{prefix}{obs_text}）\n"
+    else:
+        reason = getattr(snapshot, "drawdown_reason", None)
+        if status == "INSUFFICIENT_HISTORY":
+            status_text = "暂无（历史不足）"
+        else:
+            status_text = html.escape(_display_label(DRAWDOWN_STATUS_LABELS, status))
+            if reason:
+                status_text += f"（{html.escape(reason)}）"
+        pct_line = f"252日回撤历史分位：{status_text}\n"
+
+    basis_label = _display_label(
+        TECHNICAL_BASIS_LABELS, getattr(snapshot, "drawdown_price_basis", None)
+    )
+    asof_date = getattr(snapshot, "drawdown_asof_date", None) or "暂无"
+    basis_line = f"回撤口径：{html.escape(basis_label)}；截至 {html.escape(asof_date)}\n"
+
+    shadow_id = getattr(snapshot, "shadow_model_id", None)
+    shadow_total = getattr(snapshot, "shadow_total_score", None)
+    shadow_reason = getattr(snapshot, "shadow_reason", None)
+    if shadow_id:
+        if shadow_total is not None:
+            shadow_line = (
+                f"研究评分：V2 {snapshot.total_score:.1f} / 候选 {html.escape(shadow_id)} "
+                f"{float(shadow_total):.1f}（仅验证，不作为操作信号）\n"
+            )
+        else:
+            reason_suffix = f"：{html.escape(shadow_reason)}" if shadow_reason else ""
+            shadow_line = (
+                f"研究评分：V2 {snapshot.total_score:.1f} / 候选 {html.escape(shadow_id)} "
+                f"暂无{reason_suffix}（仅验证，不作为操作信号）\n"
+            )
+    else:
+        shadow_line = ""
+
+    return (
+        "📉 <b>回撤与风险（研究指标）</b>\n"
+        f"近60/120/252交易日当前回撤：{cd60} / {cd120} / {cd252}\n"
+        f"{mdd_line}"
+        f"{pct_line}"
+        f"{basis_line}"
+        f"{shadow_line}\n"
+    )
+
+
 def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optional[str] = None) -> str:
     icon = level_icon(snapshot.level)
     safe_asset = html.escape(snapshot.asset_name)
@@ -1142,6 +1382,7 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     risk = snapshot_risk_warning(snapshot)
     risk_line = f"{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n" if risk in HIGH_RISK_WARNING_LABELS else ""
     dca_line = f"参考定投：{html.escape(snapshot_dca_action(snapshot))}\n"
+    drawdown_section = _format_drawdown_diagnostic_section(snapshot)
     return (
         f"{icon} <b>红利机会 · {html.escape(_display_label(OPPORTUNITY_LEVEL_LABELS, snapshot.level))}</b>\n"
         f"评分：<b>{snapshot.total_score:.0f} / 100</b>\n"
@@ -1176,6 +1417,7 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / 20\n\n"
         f"RSI14：{f(snapshot.rsi14, 2)}\n\n"
         f"{crowding_section}"
+        f"{drawdown_section}"
         f"{breakdown}"
         f"总分：<b>{snapshot.total_score:.0f} / 100</b>\n\n"
         f"📅 <b>数据日期</b>\n"

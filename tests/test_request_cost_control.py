@@ -738,3 +738,89 @@ def test_bond_cache_avoids_refetch_during_long_holiday_window(monkeypatch):
 
     assert first == old_row and second == old_row
     fetch.assert_awaited_once()
+
+
+def test_long_history_single_flight_and_bounded_extension_and_short_cache_protection(monkeypatch):
+    from src import data_fetcher
+    from src.market import CHINA_CALENDAR
+
+    now = datetime.fromisoformat("2026-12-04T14:50:00+08:00")
+    dates = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2020-01-01", end_date="2026-12-04")]
+
+    # 1. Single-flight + bounded extension once when <1008 bars near start date.
+    short_df = pd.DataFrame({"收盘": [1.5] * 800}, index=pd.DatetimeIndex(dates[-800:]))
+    short_df.attrs.update(
+        technical_history_days=1800,
+        price_basis="qfq",
+        price_basis_asof="2026-12-04",
+    )
+    long_df = pd.DataFrame({"收盘": [1.5] * 1100}, index=pd.DatetimeIndex(dates[-1100:]))
+    long_df.attrs.update(
+        technical_history_days=2165,
+        price_basis="qfq",
+        price_basis_asof="2026-12-04",
+    )
+    # Force earliest_d within 30 days of (now - 1800 days) on first call to trigger single extension.
+    first_df = pd.DataFrame({"收盘": [1.5] * 800}, index=pd.DatetimeIndex(dates[-1150:-350]))
+    first_df.attrs.update(
+        technical_history_days=1800,
+        price_basis="qfq",
+        price_basis_asof="2026-12-04",
+    )
+    # Replace end date with current date while keeping start near -1800d (e.g. gapless recent 800? use exact 800 bars starting 2022-01-04)
+    # Actually just ensure history_dates_are_current is True on first_df by taking dates[-800:] and days=1200!
+    calls = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_get_history(asset_code, days, price_adjust="qfq"):
+        calls.append((asset_code, days, price_adjust))
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+            df = short_df.copy()
+            df.attrs.update(technical_history_days=days, price_basis="qfq", price_basis_asof="2026-12-04")
+            return df
+        df = long_df.copy()
+        df.attrs.update(technical_history_days=days, price_basis="qfq", price_basis_asof="2026-12-04")
+        return df
+
+    monkeypatch.setattr(data_fetcher, "get_history_data", fake_get_history)
+    context = SimpleNamespace(bot_data={})
+
+    async def run_concurrent():
+        # Set days matching earliest date of short_df so bounded extension triggers once.
+        span_days = (now.date() - dates[-800]).days + 5
+        t1 = asyncio.create_task(data_fetcher.get_long_history_data_cached(context, "515450", span_days, now))
+        await entered.wait()
+        t2 = asyncio.create_task(data_fetcher.get_long_history_data_cached(context, "515450", span_days, now))
+        release.set()
+        return await asyncio.gather(t1, t2)
+
+    r1, r2 = asyncio.run(run_concurrent())
+    assert len(calls) == 2
+    assert r1 is r2
+    assert len(r1) == 1100
+    # Valid long qfq populates short cache as well so normal V2 doesn't refetch.
+    assert context.bot_data[data_fetcher.KEY_HIST_CACHE]["515450"] is r1
+
+    # 2. Failed/invalid extended history must NOT overwrite valid short cache and enters cooldown.
+    valid_short = pd.DataFrame({"收盘": [1.5] * 300}, index=pd.DatetimeIndex(dates[-300:]))
+    valid_short.attrs.update(technical_history_days=550, price_basis="qfq", price_basis_asof="2026-12-04")
+    ctx2 = SimpleNamespace(bot_data={
+        data_fetcher.KEY_CACHE_DATE: "2026-12-04",
+        data_fetcher.KEY_HIST_CACHE: {"515180": valid_short},
+    })
+    bad_long = pd.DataFrame({"收盘": [1.5] * 300}, index=pd.DatetimeIndex(dates[-300:]))
+    bad_long.attrs.update(technical_history_days=1800, price_basis="unadjusted_fallback", price_basis_asof="2026-12-04")
+    fail_fetch = AsyncMock(return_value=bad_long)
+    monkeypatch.setattr(data_fetcher, "get_history_data", fail_fetch)
+
+    res_fail = asyncio.run(data_fetcher.get_long_history_data_cached(ctx2, "515180", 1800, now))
+    assert res_fail is None
+    assert ctx2.bot_data[data_fetcher.KEY_HIST_CACHE]["515180"] is valid_short
+    assert "515180" in ctx2.bot_data[data_fetcher.KEY_LONG_HIST_FAILURE_CACHE]
+    # Cooldown prevents immediate retry
+    res_cd = asyncio.run(data_fetcher.get_long_history_data_cached(ctx2, "515180", 1800, now + timedelta(minutes=5)))
+    assert res_cd is None
+    fail_fetch.assert_awaited_once()

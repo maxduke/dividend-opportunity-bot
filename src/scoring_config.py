@@ -84,3 +84,52 @@ HIGH_RISK_VALUATION_SCORE_MAX = 10.0
 HIGH_RISK_DY_PERCENTILE_MAX = 0.15
 HIGH_RISK_MA200_DEVIATION_MIN = 0.10
 HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX = 25.0
+
+# --- Drawdown diagnostics & candidate scoring (Phase 1 / Phase 2) ---
+DRAWDOWN_FEATURE_VERSION = "dd_v1"
+DRAWDOWN_SHADOW_MODEL_ID = "v2_dd_15_10_v1"
+DRAWDOWN_WINDOWS = (60, 120, 252)
+DRAWDOWN_MDD_3Y_WINDOW = 756
+DRAWDOWN_MDD_5Y_WINDOW = 1260
+DRAWDOWN_REF_TARGET_OBS = 756
+DRAWDOWN_REF_MIN_OBS = 504
+DRAWDOWN_REF_MIN_SPAN_YEARS = 2.0
+DRAWDOWN_TIE_TOLERANCE = 1e-10
+DRAWDOWN_ZERO_TOLERANCE = 1e-10
+
+# q in [0, 0.30) -> 0, [0.30, 0.50) -> 2, [0.50, 0.70) -> 4,
+# [0.70, 0.85) -> 6, [0.85, 0.95) -> 8, [0.95, 1.0] -> 10.
+DRAWDOWN_PERCENTILE_BUCKETS = (
+    (0.30, 0.0),
+    (0.50, 2.0),
+    (0.70, 4.0),
+    (0.85, 6.0),
+    (0.95, 8.0),
+)
+
+DRAWDOWN_CANDIDATE_MODELS = {
+    "v2_dd_20_5_v1": {
+        "alias": "DD05",
+        "ma200_weight": 20.0,
+        "dd_weight": 5.0,
+        "promotable": True,
+    },
+    "v2_dd_15_10_v1": {
+        "alias": "DD10",
+        "ma200_weight": 15.0,
+        "dd_weight": 10.0,
+        "promotable": True,
+    },
+    "v2_dd_10_15_v1": {
+        "alias": "DD15",
+        "ma200_weight": 10.0,
+        "dd_weight": 15.0,
+        "promotable": True,
+    },
+    "v2_dd_0_25_v1": {
+        "alias": "DD25",
+        "ma200_weight": 0.0,
+        "dd_weight": 25.0,
+        "promotable": False,
+    },
+}
