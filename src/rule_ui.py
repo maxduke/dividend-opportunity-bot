@@ -122,6 +122,8 @@ def summary(snapshot):
         f'估值日期：{html.escape(snapshot.valuation_date or "暂无")}\n'
         f'计算时间：{html.escape(snapshot.snapshot_at)}'
     )
+    if getattr(snapshot, 'active_model_available', None) is False:
+        text += '\n⚠️ 候选模型回撤数据不可用，V2 评分仅作诊断展示。'
     if snapshot.technical_price_basis == 'unavailable':
         text += '\n⚠️ 部分评分：不包含 MA200、RSI14 和拥挤度。'
     elif snapshot.technical_price_basis == 'qfq_history_close':
@@ -247,6 +249,8 @@ async def rule_callback(update, context):
                 2,
             )
             data['data_notes'] = json.loads(data['data_notes'] or '[]')
+            if data.get('active_model_available') is not None:
+                data['active_model_available'] = bool(data['active_model_available'])
             snapshot = OpportunitySnapshot(**{f.name: data[f.name] for f in fields(OpportunitySnapshot) if f.name in data})
             # Read exactly the summary's persisted snapshot: expanding never fetches providers.
             for chunk in format_opportunity_chunks(snapshot):

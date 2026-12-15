@@ -1,0 +1,49 @@
+{
+  "candidate": "DD10",
+  "decision": "INCONCLUSIVE",
+  "reasons": [
+    "qualifying_assets=0<3",
+    "oos_years=0<2",
+    "episodes=0<20_or_assets=0<3"
+  ],
+  "gates": {
+    "gate1_evidence_provenance": {
+      "status": "INCONCLUSIVE",
+      "reasons": [
+        "qualifying_assets=0<3",
+        "oos_years=0<2",
+        "episodes=0<20_or_assets=0<3"
+      ],
+      "qualifying_assets": [],
+      "oos_years": []
+    },
+    "gate2_primary_wealth_and_ci": {
+      "status": "INCONCLUSIVE",
+      "pooled_diff_pp": null,
+      "bootstrap": {
+        "status": "INCONCLUSIVE",
+        "reason": "insufficient-common-oos-sessions:0<126",
+        "n_common": 0,
+        "ci_low_pp": null,
+        "ci_high_pp": null,
+        "mean_diff_pp": null
+      }
+    },
+    "gate3_cross_asset_and_mdd": {
+      "status": "INCONCLUSIVE",
+      "asset_diffs_pp": {},
+      "mdd_diffs_pp": {}
+    },
+    "gate4_episode_precision_63d": {
+      "status": "INCONCLUSIVE"
+    },
+    "gate5_frequency_gates_sensitivity": {
+      "status": "INCONCLUSIVE",
+      "sensitivities_pp": {}
+    },
+    "gate6_fixed_dca_context": {
+      "v2_vs_fixed_pp": null,
+      "cand_vs_fixed_pp": null
+    }
+  }
+}

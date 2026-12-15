@@ -1,0 +1,162 @@
+{
+  "base_commit_sha": "0bcc3e016e7e1262688c8ac8826500f1c4fcbc52",
+  "drawdown_feature_version": "dd_v1",
+  "price_basis": "hfq",
+  "availability_lag_sessions": 1,
+  "dca_freq_sessions": 21,
+  "fee_bps": 10.0,
+  "cash_yield": 0.0,
+  "initial_reserve_mult": 0.0,
+  "bootstrap_reps": 2000,
+  "block_size": 63,
+  "seed": 42,
+  "candidates": [
+    "V2_CONTROL",
+    "DD05",
+    "DD10",
+    "DD15",
+    "DD25"
+  ],
+  "primary_candidate": "DD10",
+  "source_manifest": {
+    "fetched_at": "2026-12-08T09:42:52.822961+08:00",
+    "cutoff_date": "2026-12-07",
+    "assets": {
+      "515180": {
+        "asset": "515180",
+        "benchmark": "000922",
+        "hfq_error": "ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))",
+        "hfq": {
+          "file": "prices/515180_hfq.csv",
+          "sha256": "c06ca01e5c3386d53e21591353df246eed0fe07752d976fdf503d31e68f93829",
+          "rows": 1687,
+          "start": "2019-12-20",
+          "end": "2026-12-07"
+        },
+        "nav_tr": {
+          "file": "prices/515180_nav_tr.csv",
+          "sha256": "947b32826fa3a106afcc4a0aea8e0175b608da26703a40109f8878840d6ad22b",
+          "rows": 1697,
+          "start": "2019-11-26",
+          "end": "2026-12-07"
+        }
+      },
+      "515100": {
+        "asset": "515100",
+        "benchmark": "930955",
+        "hfq": {
+          "file": "prices/515100_hfq.csv",
+          "sha256": "a0d44d2e87aa1dcfc6b76a1438449cfee52407582125099f61fc48f44bd2210e",
+          "rows": 1560,
+          "start": "2020-07-03",
+          "end": "2026-12-07"
+        },
+        "nav_tr": {
+          "file": "prices/515100_nav_tr.csv",
+          "sha256": "bf2cec9d190101d785da279e14e469b021fc26c3ce95d4709c0dac8e8df09665",
+          "rows": 1571,
+          "start": "2020-05-22",
+          "end": "2026-12-07"
+        }
+      },
+      "512890": {
+        "asset": "512890",
+        "benchmark": "H30269",
+        "hfq_error": "ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))",
+        "nav_tr": {
+          "file": "prices/512890_nav_tr.csv",
+          "sha256": "b9297ea4a730845e6b588d954041199f89bee4ff7ba3b9ed525bdb7c8176a927",
+          "rows": 1923,
+          "start": "2018-12-19",
+          "end": "2026-12-07"
+        }
+      },
+      "510880": {
+        "asset": "510880",
+        "benchmark": "000015",
+        "hfq_error": "ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))",
+        "nav_tr": {
+          "file": "prices/510880_nav_tr.csv",
+          "sha256": "0605b78c92254bb7e4cb641ddd12d1e239fe4805e394adcb96b1ce447a40522f",
+          "rows": 4868,
+          "start": "2006-11-17",
+          "end": "2026-12-07"
+        }
+      },
+      "515450": {
+        "asset": "515450",
+        "benchmark": "SPCLLHCP",
+        "hfq_error": "ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))",
+        "hfq": {
+          "file": "prices/515450_hfq.csv",
+          "sha256": "7fbe9156de1efcd7b07abc9e7c6d578d87691d2b3513e7308c728516b6e49585",
+          "rows": 1646,
+          "start": "2020-02-26",
+          "end": "2026-12-07"
+        },
+        "nav_tr": {
+          "file": "prices/515450_nav_tr.csv",
+          "sha256": "f49369abcffb89d4bff2bb75ec28a62bca5f00e16a28652c6f1e09e1fccfae91",
+          "rows": 1656,
+          "start": "2020-01-17",
+          "end": "2026-12-07"
+        }
+      }
+    },
+    "benchmarks": {
+      "000922": {
+        "benchmark": "000922",
+        "danjuan_rows": 258,
+        "csindex_rows": 20,
+        "file": "valuations/000922.csv",
+        "sha256": "6a83ab0169b313e1a6c34d85a36e5c94f572c40b8a3753656933fc80ddef964c",
+        "rows": 274,
+        "dy_rows": 20,
+        "start": "2021-12-07",
+        "end": "2026-12-07"
+      },
+      "930955": {
+        "benchmark": "930955",
+        "csindex_rows": 20,
+        "file": "valuations/930955.csv",
+        "sha256": "726ed291fff1ec1f0cd877de91aee9223fa026ae014b01211d3708520bdf3ab6",
+        "rows": 20,
+        "dy_rows": 20,
+        "start": "2026-11-10",
+        "end": "2026-12-07"
+      },
+      "H30269": {
+        "benchmark": "H30269",
+        "danjuan_rows": 258,
+        "csindex_rows": 20,
+        "file": "valuations/H30269.csv",
+        "sha256": "de06414cf2b5cdbdd129e3152daa45abd4a62ca8b413fd8cbbc19d58b3ae34df",
+        "rows": 274,
+        "dy_rows": 20,
+        "start": "2021-12-07",
+        "end": "2026-12-07"
+      },
+      "000015": {
+        "benchmark": "000015",
+        "danjuan_rows": 258,
+        "csindex_rows": 20,
+        "file": "valuations/000015.csv",
+        "sha256": "e9e01821b4af4e5e206db2de95b2c9829a7d791e7d30826729bb243f340e3753",
+        "rows": 274,
+        "dy_rows": 20,
+        "start": "2021-12-07",
+        "end": "2026-12-07"
+      },
+      "SPCLLHCP": {
+        "benchmark": "SPCLLHCP"
+      }
+    },
+    "cn10y": {
+      "file": "cn10y.csv",
+      "sha256": "17aa9275985ccc24daf788260fd89063527ec3dac55d403420994cb2a2dc40a8",
+      "rows": 2230,
+      "start": "2018-01-02",
+      "end": "2026-12-07"
+    }
+  }
+}

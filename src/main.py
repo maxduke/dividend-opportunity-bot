@@ -14,6 +14,8 @@ from .config import (
     KEY_CACHE_DATE,
     KEY_HIST_CACHE,
     KEY_HIST_FAILURE_CACHE,
+    KEY_LONG_HIST_CACHE,
+    KEY_LONG_HIST_FAILURE_CACHE,
     KEY_NAME_CACHE,
     KEY_QUOTE_FAILURE_COUNTS,
     KEY_QUOTE_FAILURE_NOTIFIED,
@@ -51,6 +53,8 @@ async def post_init(application: Application):
         {
             KEY_HIST_CACHE: {},
             KEY_HIST_FAILURE_CACHE: {},
+            KEY_LONG_HIST_CACHE: {},
+            KEY_LONG_HIST_FAILURE_CACHE: {},
             KEY_NAME_CACHE: {},
             KEY_QUOTE_FAILURE_COUNTS: {},
             KEY_QUOTE_FAILURE_NOTIFIED: {},

@@ -33,6 +33,8 @@ from .config import (
     KEY_CACHE_DATE,
     KEY_HIST_CACHE,
     KEY_HIST_FAILURE_CACHE,
+    KEY_LONG_HIST_CACHE,
+    KEY_LONG_HIST_FAILURE_CACHE,
     KEY_QUOTE_FAILURE_COUNTS,
     KEY_QUOTE_FAILURE_NOTIFIED,
     OPPORTUNITY_ALERT_THRESHOLD,
@@ -56,6 +58,7 @@ from .database import (
     rule_is_current,
 )
 from .opportunity import (
+    _snapshot_feature_version,
     evaluate_opportunity,
     save_opportunity_snapshot,
     snapshot_is_valid_monitor_baseline,
@@ -454,14 +457,23 @@ async def _add_opportunity_rule(update, context, args, work=None):
             if valid_baseline
             else None
         )
+        monitor_feature_version = (
+            _snapshot_feature_version(monitor_model, getattr(snapshot, "drawdown_feature_version", None)) or None
+            if valid_baseline
+            else None
+        )
+        extra_col = ", last_monitor_feature_version" if monitor_feature_version is not None else ""
+        extra_ph = ", ?" if monitor_feature_version is not None else ""
+        extra_val = (monitor_feature_version,) if monitor_feature_version is not None else ()
         try:
             created_rule_id = db_execute(
-                """
+                f"""
                 INSERT INTO opportunity_rules (
                     user_id, asset_code, asset_name, pricing_asset_code, benchmark_code, benchmark_name,
                     min_score, last_score, last_level, last_observed_at,
-                    last_monitor_score, last_monitor_level, last_monitor_model, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    last_monitor_score, last_monitor_level, last_monitor_model,
+                    created_at, updated_at{extra_col}
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{extra_ph})
                 """,
                 (
                     update.effective_user.id,
@@ -479,6 +491,7 @@ async def _add_opportunity_rule(update, context, args, work=None):
                     monitor_model,
                     now,
                     now,
+                    *extra_val,
                 ),
                 swallow_errors=False,
                 return_lastrowid=True,
@@ -649,12 +662,17 @@ async def set_rule_active(rule, user_id, context, active, work=None):
             if valid_baseline
             else None
         )
+        monitor_feature_version = (
+            _snapshot_feature_version(monitor_model, getattr(snapshot, "drawdown_feature_version", None)) or None
+            if valid_baseline
+            else None
+        )
         db_execute(
             """
             UPDATE opportunity_rules
             SET is_active = 1, revision = revision + 1, last_score = ?, last_level = ?,
                 last_observed_at = ?, last_monitor_score = ?, last_monitor_level = ?,
-                last_monitor_model = ?,
+                last_monitor_model = ?, last_monitor_feature_version = ?,
                 last_alert_score = NULL, last_alert_level = NULL, last_alert_at = NULL,
                 updated_at = ?
             WHERE id = ? AND user_id = ?
@@ -666,6 +684,7 @@ async def set_rule_active(rule, user_id, context, active, work=None):
                 monitor_score,
                 monitor_level,
                 monitor_model,
+                monitor_feature_version,
                 datetime.now(SHANGHAI_TZ).isoformat(),
                 rule["id"],
                 user_id,
@@ -840,6 +859,8 @@ async def _proxy_status_command(update, context, args, work=None):
 async def refresh_cache_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.bot_data[KEY_HIST_CACHE] = {}
     context.bot_data[KEY_HIST_FAILURE_CACHE] = {}
+    context.bot_data[KEY_LONG_HIST_CACHE] = {}
+    context.bot_data[KEY_LONG_HIST_FAILURE_CACHE] = {}
     context.bot_data[KEY_BROAD_MARKET_CACHE] = {}
     context.bot_data[KEY_BROAD_MARKET_FAILURE_AT] = {}
     context.bot_data[KEY_CACHE_DATE] = None

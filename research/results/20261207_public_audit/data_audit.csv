@@ -1,0 +1,6 @@
+asset,benchmark,price_basis,price_sessions,price_start,price_end,known_suspensions,dd_mature_full_sessions,dd_mature_partial_sessions,dd_invalid_sessions,valuation_total_rows,valuation_dy_rows,full_v2_replay_rows,full_v2_percentile_rows,revision_regime_note
+515180,000922,nav_tr,1697,2019-11-26,2026-12-07,,686,0,760,274,20,1214,0,standard
+515100,930955,nav_tr,1571,2020-05-22,2026-12-07,,557,0,763,20,20,19,0,standard
+512890,H30269,nav_tr,1923,2018-12-19,2026-12-07,2021-10-22,909,0,763,274,20,1214,0,2026-12 index methodology revision noted separately; active promotion blocked until post-revision gate/data verified
+510880,000015,nav_tr,4868,2006-11-17,2026-12-07,,3850,0,767,274,20,1214,0,2026-12 index methodology revision noted separately; active promotion blocked until post-revision gate/data verified
+515450,SPCLLHCP,nav_tr,1656,2020-01-17,2026-12-07,,643,0,762,0,0,0,0,standard

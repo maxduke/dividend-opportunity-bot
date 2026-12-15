@@ -91,6 +91,8 @@ def db_init():
                 last_monitor_score REAL,
                 last_monitor_level TEXT,
                 last_monitor_model TEXT,
+                last_monitor_feature_version TEXT,
+                last_monitor_methodology_version TEXT,
                 last_alert_score REAL,
                 last_alert_level TEXT,
                 last_alert_at TEXT,
@@ -179,6 +181,31 @@ def db_init():
                 relative_strength_60d REAL,
                 score_delta REAL,
                 score_delta_reason TEXT,
+                current_drawdown_60 REAL,
+                current_drawdown_120 REAL,
+                max_drawdown_3y REAL,
+                max_drawdown_3y_peak_date TEXT,
+                max_drawdown_3y_trough_date TEXT,
+                max_drawdown_5y REAL,
+                drawdown_percentile_252 REAL,
+                drawdown_ref_count INTEGER,
+                drawdown_ref_start TEXT,
+                drawdown_ref_end TEXT,
+                drawdown_asof_date TEXT,
+                drawdown_mdd_asof_date TEXT,
+                drawdown_price_basis TEXT,
+                drawdown_status TEXT,
+                drawdown_reason TEXT,
+                drawdown_feature_version TEXT,
+                shadow_model_id TEXT,
+                shadow_ma200_score REAL,
+                shadow_drawdown_score REAL,
+                shadow_total_score REAL,
+                shadow_level TEXT,
+                shadow_reason TEXT,
+                active_model_available INTEGER,
+                ma200_score REAL,
+                drawdown_score REAL,
                 alert_sent INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(rule_id) REFERENCES opportunity_rules(id)
             )''')
@@ -222,6 +249,31 @@ def _ensure_opportunity_snapshot_schema(cursor: sqlite3.Cursor):
         ("relative_strength_60d", "REAL"),
         ("score_delta", "REAL"),
         ("score_delta_reason", "TEXT"),
+        ("current_drawdown_60", "REAL"),
+        ("current_drawdown_120", "REAL"),
+        ("max_drawdown_3y", "REAL"),
+        ("max_drawdown_3y_peak_date", "TEXT"),
+        ("max_drawdown_3y_trough_date", "TEXT"),
+        ("max_drawdown_5y", "REAL"),
+        ("drawdown_percentile_252", "REAL"),
+        ("drawdown_ref_count", "INTEGER"),
+        ("drawdown_ref_start", "TEXT"),
+        ("drawdown_ref_end", "TEXT"),
+        ("drawdown_asof_date", "TEXT"),
+        ("drawdown_mdd_asof_date", "TEXT"),
+        ("drawdown_price_basis", "TEXT"),
+        ("drawdown_status", "TEXT"),
+        ("drawdown_reason", "TEXT"),
+        ("drawdown_feature_version", "TEXT"),
+        ("shadow_model_id", "TEXT"),
+        ("shadow_ma200_score", "REAL"),
+        ("shadow_drawdown_score", "REAL"),
+        ("shadow_total_score", "REAL"),
+        ("shadow_level", "TEXT"),
+        ("shadow_reason", "TEXT"),
+        ("active_model_available", "INTEGER"),
+        ("ma200_score", "REAL"),
+        ("drawdown_score", "REAL"),
         ("alert_sent", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if column not in existing:
@@ -249,6 +301,10 @@ def _ensure_opportunity_rule_schema(cursor: sqlite3.Cursor):
         cursor.execute("UPDATE opportunity_rules SET last_monitor_level = last_level")
     if "last_monitor_model" not in existing:
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_model TEXT")
+    if "last_monitor_feature_version" not in existing:
+        cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_feature_version TEXT")
+    if "last_monitor_methodology_version" not in existing:
+        cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_methodology_version TEXT")
 
 
 def _ensure_benchmark_valuation_schema(cursor: sqlite3.Cursor):

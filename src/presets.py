@@ -14,6 +14,8 @@ class BenchmarkMeta:
     benchmark_name: str
     valuation_source: str
     valuation_etf_code: Optional[str] = None
+    methodology_revision_date: Optional[str] = None
+    methodology_revision_note: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,8 @@ class AssetPreset:
     benchmark_name: str
     valuation_source: str
     valuation_etf_code: Optional[str] = None
+    methodology_revision_date: Optional[str] = None
+    methodology_revision_note: Optional[str] = None
 
 
 BENCHMARK_REGISTRY: dict[str, BenchmarkMeta] = {
@@ -54,12 +58,22 @@ BENCHMARK_REGISTRY: dict[str, BenchmarkMeta] = {
         benchmark_name="红利低波",
         valuation_source="csindex",
         valuation_etf_code="512890",
+        methodology_revision_date="2026-12-14",
+        methodology_revision_note=(
+            "该基准已于 2026-12-14 实施编制方案修订（优化股利支付率选样并新增市值/成交额权重上限）；"
+            "历史估值分位及四季报持仓披露前的 PB 估算存在过渡期口径差异，请结合绝对估值参考"
+        ),
     ),
     "000015": BenchmarkMeta(
         benchmark_code="000015",
         benchmark_name="上证红利",
         valuation_source="csindex",
         valuation_etf_code="510880",
+        methodology_revision_date="2026-12-14",
+        methodology_revision_note=(
+            "该基准已于 2026-12-14 实施编制方案修订（新增市值/成交额可投资权重上限）；"
+            "历史估值分位及四季报持仓披露前的 PB 估算存在过渡期口径差异，请结合绝对估值参考"
+        ),
     ),
 }
 

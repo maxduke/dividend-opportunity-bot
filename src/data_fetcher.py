@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import asyncio
+import hashlib
 import logging
 import math
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from .config import (
     AKSHARE_CALL_TIMEOUT_SECONDS,
     AKSHARE_PROXY_CALL_TIMEOUT_SECONDS,
     BROAD_MARKET_SYMBOL,
+    DRAWDOWN_HISTORY_DAYS,
     ENABLE_AKSHARE_PROXY_PATCH,
     ETF_PREFIXES,
     FETCH_FAILURE_THRESHOLD,
@@ -29,6 +31,8 @@ from .config import (
     KEY_CACHE_DATE,
     KEY_HIST_CACHE,
     KEY_HIST_FAILURE_CACHE,
+    KEY_LONG_HIST_CACHE,
+    KEY_LONG_HIST_FAILURE_CACHE,
     KEY_NAME_CACHE,
     KEY_QUOTE_FAILURE_COUNTS,
     KEY_QUOTE_FAILURE_NOTIFIED,
@@ -417,6 +421,48 @@ def history_failure_is_fresh(context: ContextTypes.DEFAULT_TYPE, asset_code: str
     return (current - failed_at).total_seconds() < HISTORY_FAILURE_COOLDOWN_MINUTES * 60
 
 
+def long_history_failure_is_fresh(
+    context: ContextTypes.DEFAULT_TYPE,
+    asset_code: str,
+    now=None,
+) -> bool:
+    if HISTORY_FAILURE_COOLDOWN_MINUTES <= 0:
+        return False
+    failed_at = context.bot_data.get(KEY_LONG_HIST_FAILURE_CACHE, {}).get(str(asset_code))
+    if not isinstance(failed_at, datetime):
+        return False
+    current = now or datetime.now(SHANGHAI_TZ)
+    if failed_at.tzinfo is None:
+        failed_at = failed_at.replace(tzinfo=SHANGHAI_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=SHANGHAI_TZ)
+    return (current - failed_at).total_seconds() < HISTORY_FAILURE_COOLDOWN_MINUTES * 60
+
+
+def long_history_is_usable(frame, days: int = DRAWDOWN_HISTORY_DAYS, now=None) -> bool:
+    """Return whether a frame is current qfq extended history suitable for drawdown reference."""
+    if frame is None or getattr(frame, "empty", True):
+        return False
+    current = now or datetime.now(SHANGHAI_TZ)
+    if isinstance(current, datetime):
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=SHANGHAI_TZ)
+        current_date = current.astimezone(SHANGHAI_TZ).date()
+    else:
+        current_date = current
+    try:
+        basis_asof = date.fromisoformat(str(frame.attrs.get("price_basis_asof"))[:10])
+    except (TypeError, ValueError):
+        return False
+    return (
+        frame.attrs.get("technical_history_days", 0) >= days
+        and history_is_sufficient(frame, days)
+        and frame.attrs.get("price_basis") == PRICE_ADJUSTMENT == "qfq"
+        and basis_asof == current_date
+        and history_dates_are_current(frame, current_date)
+    )
+
+
 # --- 缓存 ---
 
 def ensure_daily_history_cache(context: ContextTypes.DEFAULT_TYPE, now: datetime) -> Dict[str, pd.DataFrame]:
@@ -426,9 +472,14 @@ def ensure_daily_history_cache(context: ContextTypes.DEFAULT_TYPE, now: datetime
         logger.info(f"日期变更或首次运行，清空并重建 {today_str} 的历史数据缓存。")
         bot_data[KEY_HIST_CACHE] = {}
         bot_data[KEY_HIST_FAILURE_CACHE] = {}
+        bot_data[KEY_LONG_HIST_CACHE] = {}
+        bot_data[KEY_LONG_HIST_FAILURE_CACHE] = {}
         bot_data[KEY_BROAD_MARKET_CACHE] = {}
         bot_data[KEY_BROAD_MARKET_FAILURE_AT] = {}
         bot_data[KEY_CACHE_DATE] = today_str
+    else:
+        bot_data.setdefault(KEY_LONG_HIST_CACHE, {})
+        bot_data.setdefault(KEY_LONG_HIST_FAILURE_CACHE, {})
     return bot_data.get(KEY_HIST_CACHE, {})
 
 
@@ -696,6 +747,22 @@ async def get_history_data(
         df.set_index("日期", inplace=True)
         df.attrs["technical_history_days"] = days
         df.attrs["fetched_at"] = today.isoformat()
+        df.attrs["source"] = source
+        df.attrs["asset_code"] = str(asset_code)
+        try:
+            idx_dates = pd.to_datetime(df.index, errors="coerce").dropna()
+            if not idx_dates.empty and "收盘" in df.columns:
+                closes_num = pd.to_numeric(df["收盘"], errors="coerce").dropna()
+                df.attrs["first_completed_date"] = idx_dates.min().date().isoformat()
+                df.attrs["last_completed_date"] = idx_dates.max().date().isoformat()
+                df.attrs["obs_count"] = int(len(closes_num))
+                hasher = hashlib.sha256()
+                for ts, close_val in zip(df.index, pd.to_numeric(df["收盘"], errors="coerce")):
+                    if pd.notna(ts) and pd.notna(close_val):
+                        hasher.update(f"{pd.Timestamp(ts).date().isoformat()}:{float(close_val):.8f};".encode())
+                df.attrs["series_fingerprint"] = hasher.hexdigest()[:16]
+        except Exception:
+            pass
         if source == "sina" and asset_code.startswith(ETF_PREFIXES):
             logger.info(f"ETF({asset_code}) 使用新浪历史数据，仅能提供不复权数据。")
             df.attrs["price_basis"] = "unadjusted_fallback"
@@ -754,6 +821,88 @@ async def get_history_data_cached(
             # Retain degraded history for display, but keep technical scoring off
             # and avoid another paid attempt until the cooldown expires.
             failures[asset_code] = current
+        return fetched
+
+
+async def get_long_history_data_cached(
+    context: ContextTypes.DEFAULT_TYPE,
+    asset_code: str,
+    days: int = DRAWDOWN_HISTORY_DAYS,
+    now: Optional[datetime] = None,
+) -> Union[pd.DataFrame, None]:
+    """Share one daily extended qfq history fetch per pricing asset with bounded extension."""
+    current = now or datetime.now(SHANGHAI_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        current = current.astimezone(SHANGHAI_TZ)
+
+    locks = context.bot_data.setdefault("long_hist_data_locks", {})
+    lock = locks.setdefault(asset_code, asyncio.Lock())
+    async with lock:
+        ensure_daily_history_cache(context, current)
+        long_cache = context.bot_data.setdefault(KEY_LONG_HIST_CACHE, {})
+        cached = long_cache.get(asset_code)
+        if long_history_is_usable(cached, days, current):
+            return cached
+        if long_history_failure_is_fresh(context, asset_code, current):
+            return cached
+
+        fetched = await get_history_data(asset_code, days, price_adjust=PRICE_ADJUSTMENT)
+        bot = getattr(context, "bot", None)
+        if bot is not None:
+            await notify_proxy_health(bot)
+
+        # Bounded single extension if valid qfq returned fewer than 1008 bars and
+        # earliest returned bar sits near the requested window start (asset older than window).
+        if (
+            fetched is not None
+            and not fetched.empty
+            and long_history_is_usable(fetched, days, current)
+            and _valid_close_count(fetched) < 1008
+        ):
+            try:
+                earliest_d = pd.to_datetime(fetched.index, errors="coerce").min().date()
+                requested_start_d = (current - timedelta(days=days)).date()
+                extended_days = min(days + 365, 2600)
+                if extended_days > days and (earliest_d - requested_start_d).days <= 30:
+                    extended = await get_history_data(
+                        asset_code, extended_days, price_adjust=PRICE_ADJUSTMENT
+                    )
+                    if (
+                        extended is not None
+                        and not extended.empty
+                        and long_history_is_usable(extended, days, current)
+                        and _valid_close_count(extended) >= _valid_close_count(fetched)
+                    ):
+                        fetched = extended
+            except Exception as exc:
+                logger.warning("扩展长历史窗口检查失败(%s): %s", asset_code, exc)
+
+        ensure_daily_history_cache(context, current)
+        long_cache = context.bot_data.setdefault(KEY_LONG_HIST_CACHE, {})
+        long_failures = context.bot_data.setdefault(KEY_LONG_HIST_FAILURE_CACHE, {})
+
+        if fetched is None or fetched.empty or not long_history_is_usable(fetched, days, current):
+            long_failures[asset_code] = current
+            if fetched is not None and not fetched.empty:
+                logger.warning(
+                    "长历史数据未通过 qfq/新鲜度校验(%s)，已记录冷却且不覆盖短历史缓存。",
+                    asset_code,
+                )
+            return cached
+
+        long_cache[asset_code] = fetched
+        long_failures.pop(asset_code, None)
+
+        # Reuse valid long qfq frame for normal V2 short-history path only when
+        # short cache does not already hold a usable frame.
+        short_cache = context.bot_data.setdefault(KEY_HIST_CACHE, {})
+        if not runtime_history_is_usable(short_cache.get(asset_code), TECHNICAL_HISTORY_DAYS, current):
+            if runtime_history_is_usable(fetched, TECHNICAL_HISTORY_DAYS, current):
+                short_cache[asset_code] = fetched
+                context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
+
         return fetched
 
 

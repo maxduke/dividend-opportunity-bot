@@ -15,6 +15,11 @@ build/
 *.db
 /data/
 
+# 研究原始缓存数据与大体积明细表（避免大文件入库）
+research/data/
+research/results/*/daily_scores.csv
+research/results/*/dca_ledger.csv
+
 # 环境变量文件 (非常重要!)
 .env
 
