@@ -1505,7 +1505,7 @@ def fetch_and_pin_public_data(
 
         if bm != "SPCLLHCP":
             try:
-                csi = ak.stock_zh_index_value_csindex(symbol=bm)
+                csi = ak.index_value_csindex(symbol=bm)
                 if csi is not None and not csi.empty:
                     csi_count = 0
                     for _, r in csi.iterrows():

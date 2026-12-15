@@ -6,7 +6,7 @@
 #
 akshare==1.20.78
     # via -r requirements.in
-akshare-proxy-patch==0.5.0
+akshare-proxy-patch==0.5.1
     # via -r requirements.in
 anyio==4.16.0
     # via httpx

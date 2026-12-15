@@ -879,7 +879,7 @@ def fetch_nav_history(
 def fetch_market_history(symbol: str = BROAD_MARKET_SYMBOL) -> pd.DataFrame:
     import akshare as ak
 
-    raw = ak.stock_zh_index_daily(symbol=symbol)
+    raw = ak.index_zh_daily_sina(symbol=symbol)
     return _normalise_price_frame(raw)
 
 

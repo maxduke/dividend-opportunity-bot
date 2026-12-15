@@ -43,8 +43,8 @@ def test_proxy_history_prefers_sina_and_skips_eastmoney(monkeypatch):
     result = asyncio.run(data_fetcher.get_history_data("000001", 550))
 
     assert result is not None
-    assert "stock_zh_a_daily" in calls
-    assert "stock_zh_a_hist" not in calls
+    assert "stock_zh_a_hist_sina" in calls
+    assert "stock_zh_a_hist_em" not in calls
 
 
 def test_adjusted_etf_history_uses_one_eastmoney_call(monkeypatch):
@@ -686,7 +686,7 @@ def test_proxy_stock_short_history_does_not_retry_sina_twice(monkeypatch):
     result = asyncio.run(data_fetcher.get_history_data("600000", 550))
 
     assert result is not None
-    assert calls == ["stock_zh_a_daily", "stock_zh_a_hist"]
+    assert calls == ["stock_zh_a_hist_sina", "stock_zh_a_hist_em"]
 
 
 def test_partial_qfq_etf_history_is_not_overwritten_by_unadjusted_sina(monkeypatch):

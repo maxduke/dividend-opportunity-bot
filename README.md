@@ -132,7 +132,7 @@ Opportunity 监控始终使用前复权（`qfq`）价格。原始价格仅可用
 
 ### 可选的东方财富代理
 
-项目默认锁定 AKShare `1.18.94`。如果部署环境频繁触发东方财富限流，可安装并显式开启 `akshare-proxy-patch`：
+项目默认锁定 AKShare `1.20.78`。如果部署环境频繁触发东方财富限流，可安装并显式开启 `akshare-proxy-patch`：
 
 - `ENABLE_AKSHARE_PROXY_PATCH=false`：默认关闭。
 - 开启时必须设置 `AKSHARE_PROXY_AUTH_TOKEN`；`AKSHARE_PROXY_AUTH_IP` 默认是服务商文档中的 `101.201.173.125`，这里只填写 IP，不要填写端口。token 只放在部署环境，不要提交到仓库。

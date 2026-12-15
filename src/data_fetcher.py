@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 MAX_REALTIME_QUOTE_AGE = timedelta(minutes=5)
 _EASTMONEY_PROXY_FUNCTIONS = frozenset({
-    "stock_zh_a_hist",
+    "stock_zh_a_hist_em",
     "fund_etf_hist_em",
     "stock_individual_info_em",
 })
@@ -517,7 +517,7 @@ async def get_broad_market_history_cached(
         async def operation():
             try:
                 raw = await _call_akshare(
-                    ak.stock_zh_index_daily,
+                    ak.index_zh_daily_sina,
                     symbol=symbol,
                     use_proxy=False,
                 )
@@ -643,7 +643,7 @@ async def get_history_data(
                         return None
                 if asset_code.startswith(STOCK_PREFIXES):
                     return await _call_akshare(
-                        ak.stock_zh_a_hist,
+                        ak.stock_zh_a_hist_em,
                         symbol=asset_code,
                         period="daily",
                         start_date=start_date,
@@ -683,7 +683,7 @@ async def get_history_data(
                 sina_symbol = get_sina_symbol(asset_code)
                 if asset_code.startswith(STOCK_PREFIXES):
                     return await _call_akshare(
-                        ak.stock_zh_a_daily,
+                        ak.stock_zh_a_hist_sina,
                         symbol=sina_symbol,
                         start_date=start_date,
                         end_date=end_date,
@@ -744,7 +744,7 @@ async def get_history_data(
         df = normalize_hist_df(df)
         if df is None or df.empty or "日期" not in df.columns:
             return None
-        df.set_index("日期", inplace=True)
+        df = df.set_index("日期")
         df.attrs["technical_history_days"] = days
         df.attrs["fetched_at"] = today.isoformat()
         df.attrs["source"] = source
@@ -914,7 +914,7 @@ async def _fetch_single_realtime_quote(code: str) -> Optional[RealtimeQuote]:
 
     async def fetch_quote():
         try:
-            df = await _call_akshare(ak.stock_zh_a_minute, symbol=sina_symbol, period='1')
+            df = await _call_akshare(ak.stock_zh_a_hist_min_sina, symbol=sina_symbol, period='1')
             if df is not None and not df.empty:
                 row = df.iloc[-1]
                 close_column = next(
