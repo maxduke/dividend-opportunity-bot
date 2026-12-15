@@ -49,7 +49,7 @@ def _consume_task_exception(task: asyncio.Task) -> None:
 
 def _load_trade_days_from_ak() -> set | None:
     try:
-        df = ak.tool_trade_date_hist_sina()
+        df = ak.calendar_trade_date_hist_sina()
         if df is None or df.empty:
             return None
         date_col = "trade_date" if "trade_date" in df.columns else "日期"

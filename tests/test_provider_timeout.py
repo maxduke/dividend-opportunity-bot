@@ -135,19 +135,19 @@ def test_call_akshare_enables_proxy_only_for_eastmoney_functions(monkeypatch):
 
     async def exercise():
         await data_fetcher._call_akshare(ak.fund_etf_hist_em)
-        await data_fetcher._call_akshare(ak.stock_zh_a_hist)
+        await data_fetcher._call_akshare(ak.stock_zh_a_hist_em)
         await data_fetcher._call_akshare(ak.stock_individual_info_em)
-        await data_fetcher._call_akshare(ak.stock_zh_a_minute)
-        await data_fetcher._call_akshare(ak.stock_zh_index_value_csindex)
+        await data_fetcher._call_akshare(ak.stock_zh_a_hist_min_sina)
+        await data_fetcher._call_akshare(ak.index_value_csindex)
         await data_fetcher._call_akshare(ak.bond_china_yield)
 
     asyncio.run(exercise())
 
     assert recorded == [
         ("fund_etf_hist_em", True),
-        ("stock_zh_a_hist", True),
+        ("stock_zh_a_hist_em", True),
         ("stock_individual_info_em", True),
-        ("stock_zh_a_minute", False),
-        ("stock_zh_index_value_csindex", False),
+        ("stock_zh_a_hist_min_sina", False),
+        ("index_value_csindex", False),
         ("bond_china_yield", False),
     ]

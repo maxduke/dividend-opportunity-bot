@@ -93,7 +93,7 @@ def normalize_csi_valuation(frame: pd.DataFrame, benchmark_code: str) -> Optiona
 async def fetch_csi_valuation(benchmark_code: str) -> Optional[pd.DataFrame]:
     async def operation():
         try:
-            frame = await _call_akshare(ak.stock_zh_index_value_csindex, symbol=benchmark_code)
+            frame = await _call_akshare(ak.index_value_csindex, symbol=benchmark_code)
             return normalize_csi_valuation(frame, benchmark_code)
         except Exception as exc:
             logger.warning("[VALUATION] 获取中证估值失败(%s): %s", benchmark_code, exc)

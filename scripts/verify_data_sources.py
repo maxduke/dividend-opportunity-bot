@@ -157,7 +157,7 @@ def _isolated_worker(queue, operation: str, args: tuple):
             requests._OriginalSession.request = reject_target_direct_fallback
 
             if operation == "proxy_stock_history":
-                frame = ak.stock_zh_a_hist(
+                frame = ak.stock_zh_a_hist_em(
                     symbol=args[0],
                     period="daily",
                     start_date=args[1],
@@ -218,7 +218,7 @@ def _isolated_worker(queue, operation: str, args: tuple):
             ok, detail = _validate_realtime_quote(quote)
             queue.put((ok, detail))
         elif operation == "csi":
-            frame = ak.stock_zh_index_value_csindex(symbol=args[0])
+            frame = ak.index_value_csindex(symbol=args[0])
             missing = [column for column in REQUIRED_CSI_COLUMNS if column not in frame.columns]
             if frame.empty or missing:
                 queue.put((False, {"rows": len(frame), "missing": missing, "columns": list(frame.columns)}))
