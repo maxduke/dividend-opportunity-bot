@@ -382,12 +382,16 @@ def parse_ticker_search_name(
 
 def _safe_headers(headers: Any) -> dict[str, str]:
     safe: dict[str, str] = {}
-    if not headers:
+    if not headers or not hasattr(headers, "items"):
         return safe
-    for key in ("Retry-After", "X-RateLimit-Remaining-Day"):
-        val = headers.get(key)
-        if val is not None:
-            safe[key] = str(val)
+    canonical = {
+        "retry-after": "Retry-After",
+        "x-ratelimit-remaining-day": "X-RateLimit-Remaining-Day",
+    }
+    for key, val in headers.items():
+        mapped = canonical.get(str(key).lower())
+        if mapped is not None and val is not None:
+            safe[mapped] = str(val)
     return safe
 
 
@@ -419,7 +423,9 @@ def _request_hithink_sync(
     try:
         payload = response.json()
     except (TypeError, ValueError):
-        return status_code, None, safe_hdrs, "invalid_response"
+        # Preserve HTTP status & rate-limit headers so classify_hithink_error handles
+        # non-JSON 429 / daily-limit / 5xx responses accurately.
+        return status_code, None, safe_hdrs, None
     return status_code, payload, safe_hdrs, None
 
 
@@ -594,10 +600,14 @@ def _record_success(now: Optional[datetime] = None) -> None:
     current = _as_shanghai(now)
     global _daily_limited_until, _last_status, _last_error_status, _last_success_at
     with _state_lock:
+        _last_success_at = current
+        # Never clear an active daily-limit suppression when an earlier concurrent
+        # request completes successfully afterwards.
+        if _daily_limited_until is not None and current < _daily_limited_until:
+            return
         _daily_limited_until = None
         _last_status = "OK"
         _last_error_status = None
-        _last_success_at = current
 
 
 def _record_error(status: str, now: Optional[datetime] = None) -> None:
@@ -661,6 +671,10 @@ async def _execute_with_policy(
 
     last_result = HiThinkCallResult(ok=False, status="network_error")
     for attempt in range(1, max_retries + 1):
+        attempt_now = _as_shanghai(now)
+        if is_daily_limited(attempt_now):
+            logger.info("[HITHINK] 当日限额抑制中，停止重试: %s", description)
+            return HiThinkCallResult(ok=False, status="daily_limited")
         try:
             result = await run_provider_call(
                 sync_fn,
@@ -680,11 +694,11 @@ async def _execute_with_policy(
 
         last_result = result
         if result.ok:
-            _record_success(current)
+            _record_success(attempt_now)
             return result
 
         if result.status == "daily_limited":
-            until = mark_daily_limited(current)
+            until = mark_daily_limited(attempt_now)
             logger.warning(
                 "[HITHINK] %s 触发当日限额(code=%s http=%s)，停止重试并抑制至 %s。",
                 description,
@@ -695,7 +709,7 @@ async def _execute_with_policy(
             return result
 
         if result.status in _NON_RETRYABLE_STATUSES:
-            _record_error(result.status, current)
+            _record_error(result.status, attempt_now)
             logger.warning(
                 "[HITHINK] %s 失败且不重试 status=%s code=%s http=%s",
                 description,
@@ -705,8 +719,11 @@ async def _execute_with_policy(
             )
             return result
 
-        _record_error(result.status, current)
+        _record_error(result.status, attempt_now)
         if result.status in _RETRYABLE_STATUSES and attempt < max_retries:
+            if is_daily_limited(_as_shanghai(now)):
+                logger.info("[HITHINK] 当日限额抑制中，跳过退避重试: %s", description)
+                return HiThinkCallResult(ok=False, status="daily_limited")
             exp_delay = base_delay * (2 ** (attempt - 1))
             hint = result.retry_after_seconds if result.retry_after_seconds is not None else 0.0
             delay = min(max_delay, max(exp_delay, hint))

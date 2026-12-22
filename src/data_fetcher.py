@@ -487,6 +487,47 @@ def long_history_is_usable(frame, days: int = DRAWDOWN_HISTORY_DAYS, now=None) -
     )
 
 
+def _needs_post_close_refresh(frame, now) -> bool:
+    """Return True when an intraday-fetched same-day cache should refresh after 15:00."""
+    if frame is None or not isinstance(now, datetime):
+        return False
+    current = (
+        now.replace(tzinfo=SHANGHAI_TZ)
+        if now.tzinfo is None
+        else now.astimezone(SHANGHAI_TZ)
+    )
+    if current.time() < time(15, 0) or not _is_trading_day(current):
+        return False
+    raw_fetched = getattr(frame, "attrs", {}).get("fetched_at")
+    if not raw_fetched:
+        return False
+    fetched_dt = _to_shanghai_datetime(raw_fetched)
+    if fetched_dt is None:
+        return False
+    return fetched_dt.date() == current.date() and fetched_dt.time() < time(15, 0)
+
+
+def history_cache_is_fresh(frame, days: int, now=None, *, is_long: bool = False) -> bool:
+    """Return whether cached history matches provider, is usable, and is post-close fresh."""
+    current = now or datetime.now(SHANGHAI_TZ)
+    if isinstance(current, datetime):
+        current = (
+            current.replace(tzinfo=SHANGHAI_TZ)
+            if current.tzinfo is None
+            else current.astimezone(SHANGHAI_TZ)
+        )
+    if not _frame_matches_provider(frame, MARKET_DATA_PROVIDER):
+        return False
+    usable = (
+        long_history_is_usable(frame, days, current)
+        if is_long
+        else runtime_history_is_usable(frame, days, current)
+    )
+    if not usable:
+        return False
+    return not _needs_post_close_refresh(frame, current)
+
+
 # --- 缓存 ---
 
 def _frame_matches_provider(frame, provider: str) -> bool:
@@ -1133,6 +1174,10 @@ async def get_history_data_cached(
 ) -> Union[pd.DataFrame, None]:
     """Share one daily history attempt across jobs and commands."""
     current = now or datetime.now(SHANGHAI_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        current = current.astimezone(SHANGHAI_TZ)
     provider = MARKET_DATA_PROVIDER
     locks = context.bot_data.setdefault("hist_data_locks", {})
     lock = locks.setdefault(asset_code, asyncio.Lock())
@@ -1142,7 +1187,7 @@ async def get_history_data_cached(
         cached = cache.get(asset_code)
         if not _frame_matches_provider(cached, provider):
             cached = None
-        if runtime_history_is_usable(cached, days, current):
+        if history_cache_is_fresh(cached, days, current):
             return cached
 
         refreshed_at = context.bot_data.get(KEY_CACHE_REFRESHED_AT)
@@ -1158,13 +1203,21 @@ async def get_history_data_cached(
             if persisted_existing is None:
                 persisted_existing = long_existing
 
-        if persisted_hit is not None and runtime_history_is_usable(persisted_hit, days, current):
+        if persisted_hit is not None and history_cache_is_fresh(persisted_hit, days, current):
             cache[asset_code] = persisted_hit
             context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
             return persisted_hit
 
+        fallback_cached = (
+            cached
+            if runtime_history_is_usable(cached, days, current)
+            else persisted_hit
+            if runtime_history_is_usable(persisted_hit, days, current)
+            else cached
+        )
+
         if history_failure_is_fresh(context, asset_code, current):
-            return cached
+            return fallback_cached
 
         fetched = await get_history_data(asset_code, days)
         bot = getattr(context, "bot", None)
@@ -1178,11 +1231,11 @@ async def get_history_data_cached(
         cache = ensure_daily_history_cache(context, current)
         failures = context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {})
         existing_valid = persisted_existing if persisted_existing is not None else (
-            cached if runtime_history_is_usable(cached, days, current) else None
+            fallback_cached if runtime_history_is_usable(fallback_cached, days, current) else None
         )
         if fetched is None or fetched.empty:
             failures[asset_code] = current
-            return cached
+            return fallback_cached
 
         if runtime_history_is_usable(fetched, days, current):
             valid_for_replace, reason = validate_history_for_cache_replacement(
@@ -1201,7 +1254,7 @@ async def get_history_data_cached(
                     reason,
                 )
                 failures[asset_code] = current
-                return cached
+                return fallback_cached
             _persist_validated_history(
                 asset_code, provider, "short", fetched, days, current, existing=persisted_existing
             )
@@ -1212,8 +1265,8 @@ async def get_history_data_cached(
         # Retain degraded history for display only when no usable same-provider
         # frame is already cached, and avoid another attempt until cooldown expires.
         failures[asset_code] = current
-        if cached is not None and runtime_history_is_usable(cached, days, current):
-            return cached
+        if fallback_cached is not None and runtime_history_is_usable(fallback_cached, days, current):
+            return fallback_cached
         cache[asset_code] = fetched
         return fetched
 
@@ -1240,25 +1293,35 @@ async def get_long_history_data_cached(
         cached = long_cache.get(asset_code)
         if not _frame_matches_provider(cached, provider):
             cached = None
-        if long_history_is_usable(cached, days, current):
+        if history_cache_is_fresh(cached, days, current, is_long=True):
             return cached
 
         refreshed_at = context.bot_data.get(KEY_CACHE_REFRESHED_AT)
         persisted_hit, persisted_existing = _load_persisted_history(
             asset_code, provider, "long", refreshed_at=refreshed_at
         )
-        if persisted_hit is not None and long_history_is_usable(persisted_hit, days, current):
+        if persisted_hit is not None and history_cache_is_fresh(
+            persisted_hit, days, current, is_long=True
+        ):
             long_cache[asset_code] = persisted_hit
             context.bot_data.setdefault(KEY_LONG_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
             short_cache = context.bot_data.setdefault(KEY_HIST_CACHE, {})
-            if not runtime_history_is_usable(short_cache.get(asset_code), TECHNICAL_HISTORY_DAYS, current):
+            if not history_cache_is_fresh(short_cache.get(asset_code), TECHNICAL_HISTORY_DAYS, current):
                 if runtime_history_is_usable(persisted_hit, TECHNICAL_HISTORY_DAYS, current):
                     short_cache[asset_code] = persisted_hit
                     context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
             return persisted_hit
 
+        fallback_cached = (
+            cached
+            if long_history_is_usable(cached, days, current)
+            else persisted_hit
+            if long_history_is_usable(persisted_hit, days, current)
+            else cached
+        )
+
         if long_history_failure_is_fresh(context, asset_code, current):
-            return cached
+            return fallback_cached
 
         fetched = await get_history_data(asset_code, days, price_adjust=PRICE_ADJUSTMENT)
         bot = getattr(context, "bot", None)
@@ -1305,7 +1368,7 @@ async def get_long_history_data_cached(
         long_cache = context.bot_data.setdefault(KEY_LONG_HIST_CACHE, {})
         long_failures = context.bot_data.setdefault(KEY_LONG_HIST_FAILURE_CACHE, {})
         existing_valid = persisted_existing if persisted_existing is not None else (
-            cached if long_history_is_usable(cached, days, current) else None
+            fallback_cached if long_history_is_usable(fallback_cached, days, current) else None
         )
 
         if fetched is None or fetched.empty or not long_history_is_usable(fetched, days, current):
@@ -1315,7 +1378,7 @@ async def get_long_history_data_cached(
                     "长历史数据未通过 qfq/新鲜度校验(%s)，已记录冷却且不覆盖短历史缓存。",
                     asset_code,
                 )
-            return cached
+            return fallback_cached
 
         valid_for_replace, reason = validate_history_for_cache_replacement(
             fetched,
@@ -1333,7 +1396,7 @@ async def get_long_history_data_cached(
                 provider,
                 reason,
             )
-            return cached
+            return fallback_cached
 
         _persist_validated_history(
             asset_code, provider, "long", fetched, days, current, existing=persisted_existing
@@ -1342,9 +1405,9 @@ async def get_long_history_data_cached(
         long_failures.pop(asset_code, None)
 
         # Reuse valid long qfq frame for normal V2 short-history path only when
-        # short cache does not already hold a usable frame.
+        # short cache does not already hold a fresh same-provider frame.
         short_cache = context.bot_data.setdefault(KEY_HIST_CACHE, {})
-        if not runtime_history_is_usable(short_cache.get(asset_code), TECHNICAL_HISTORY_DAYS, current):
+        if not history_cache_is_fresh(short_cache.get(asset_code), TECHNICAL_HISTORY_DAYS, current):
             if runtime_history_is_usable(fetched, TECHNICAL_HISTORY_DAYS, current):
                 short_cache[asset_code] = fetched
                 context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {}).pop(asset_code, None)

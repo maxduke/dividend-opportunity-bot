@@ -47,6 +47,7 @@ from .data_fetcher import (
     calculate_rsi_wilder,
     get_history_data_cached,
     get_long_history_data_cached,
+    history_cache_is_fresh,
     history_dates_are_current,
     long_history_is_usable,
     runtime_history_is_usable,
@@ -419,7 +420,7 @@ async def evaluate_opportunity(
     supplied_history = hist_df is not None
     if hist_df is None:
         hist_df = cache.get(pricing_code)
-    if not supplied_history and not runtime_history_is_usable(
+    if not supplied_history and not history_cache_is_fresh(
         hist_df, TECHNICAL_HISTORY_DAYS, now
     ):
         fetched = await get_history_data_cached(context, pricing_code, TECHNICAL_HISTORY_DAYS, now)
@@ -685,7 +686,7 @@ async def evaluate_opportunity(
             else:
                 long_cache = bot_data.get(KEY_LONG_HIST_CACHE, {})
                 cached_long = long_cache.get(pricing_code)
-                if long_history_is_usable(cached_long, DRAWDOWN_HISTORY_DAYS, now):
+                if history_cache_is_fresh(cached_long, DRAWDOWN_HISTORY_DAYS, now, is_long=True):
                     dd_frame = cached_long
                 else:
                     dd_frame = await get_long_history_data_cached(

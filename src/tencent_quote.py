@@ -13,6 +13,7 @@ import requests
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _STOCK_CODE_RE = re.compile(r"^[0-9]{6}$")
+_EXCHANGE_TS_RE = re.compile(r"^[0-9]{14}$")
 
 
 def to_tencent_symbol(code: str) -> Optional[str]:
@@ -53,12 +54,12 @@ def _finite_non_negative(raw: object) -> Optional[float]:
 
 
 def _parse_exchange_timestamp(raw: object) -> Optional[datetime]:
-    """Parse strict 14-digit YYYYMMDDHHMMSS Tencent exchange timestamp (Asia/Shanghai)."""
+    """Parse strict 14-digit ASCII YYYYMMDDHHMMSS Tencent exchange timestamp (Asia/Shanghai)."""
     text = str(raw or "").strip()
-    if len(text) < 14 or not text[:14].isdigit():
+    if not _EXCHANGE_TS_RE.fullmatch(text):
         return None
     try:
-        return datetime.strptime(text[:14], "%Y%m%d%H%M%S").replace(tzinfo=SHANGHAI_TZ)
+        return datetime.strptime(text, "%Y%m%d%H%M%S").replace(tzinfo=SHANGHAI_TZ)
     except ValueError:
         return None
 
@@ -81,21 +82,21 @@ def parse_tencent_realtime_quote(text: str, expected_code: str) -> Optional[dict
         return None
 
     matched_parts: Optional[list[str]] = None
+    expected_key = f"v_{expected_symbol}"
     for line in str(text).splitlines():
         if '="' not in line:
             continue
         left, right = line.split('="', 1)
-        symbol = left.replace("v_", "").strip().lower()
+        if left.strip().lower() != expected_key:
+            continue
         payload = right.rsplit('"', 1)[0]
         parts = payload.split("~")
         if len(parts) <= 37:
             continue
         if parts[2].strip() != code:
             continue
-        if symbol == expected_symbol or matched_parts is None:
-            matched_parts = parts
-            if symbol == expected_symbol:
-                break
+        matched_parts = parts
+        break
 
     if matched_parts is None:
         return None

@@ -313,3 +313,94 @@ def test_request_hithink_sync_missing_key(monkeypatch):
     result = hithink_provider.search_ticker_name_sync("510300")
     assert not result.ok
     assert result.status == "missing_key"
+
+
+def test_late_concurrent_success_does_not_clear_active_daily_limit(monkeypatch):
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=TZ)
+    started = asyncio.Event()
+    release_b = asyncio.Event()
+    calls = []
+
+    async def fake_run(fn, code, *args, **kwargs):
+        calls.append(code)
+        if code == "510300":
+            started.set()
+            await release_b.wait()
+            return hithink_provider.HiThinkCallResult(
+                ok=True, status="ok", api_code=0, http_status=200, data="沪深300ETF"
+            )
+        return hithink_provider.HiThinkCallResult(
+            ok=False, status="daily_limited", api_code=4001, http_status=429
+        )
+
+    monkeypatch.setattr(hithink_provider, "run_provider_call", fake_run)
+
+    async def exercise():
+        task_b = asyncio.create_task(hithink_provider.fetch_ticker_name("510300", now=now))
+        await started.wait()
+        res_a = await hithink_provider.fetch_ticker_name("515180", now=now)
+        assert res_a is None
+        assert hithink_provider.is_daily_limited(now) is True
+        release_b.set()
+        res_b = await task_b
+        assert res_b == "沪深300ETF"
+
+    asyncio.run(exercise())
+    assert hithink_provider.is_daily_limited(now) is True
+    assert hithink_provider.get_runtime_status(now)["daily_limited"] is True
+
+
+def test_retry_loop_rechecks_daily_limit_before_next_attempt(monkeypatch):
+    now = datetime(2026, 12, 22, 10, 0, tzinfo=TZ)
+    calls = []
+
+    async def fake_run(*args, **kwargs):
+        calls.append(1)
+        return hithink_provider.HiThinkCallResult(
+            ok=False, status="server_error", api_code=5000, http_status=503
+        )
+
+    async def fake_sleep(_delay):
+        # Concurrent request triggers daily limit while this call backs off.
+        hithink_provider.mark_daily_limited(now)
+
+    monkeypatch.setattr(config, "HITHINK_MAX_RETRIES", 3)
+    monkeypatch.setattr(hithink_provider, "run_provider_call", fake_run)
+    monkeypatch.setattr(hithink_provider.asyncio, "sleep", fake_sleep)
+
+    assert asyncio.run(hithink_provider.fetch_ticker_name("510300", now=now)) is None
+    assert len(calls) == 1
+    assert hithink_provider.is_daily_limited(now) is True
+
+
+@pytest.mark.parametrize(
+    ("status_code", "headers", "expected_status", "expected_retry_after"),
+    [
+        (429, {"x-ratelimit-remaining-day": "0"}, "daily_limited", None),
+        (429, {"retry-after": "3"}, "rate_limited", 3.0),
+        (502, {}, "server_error", None),
+        (503, {"Retry-After": "2"}, "server_error", 2.0),
+        (401, {}, "auth_error", None),
+        (404, {}, "client_error", None),
+        (200, {}, "invalid_response", None),
+    ],
+)
+def test_non_json_http_responses_are_classified_by_status_and_headers(
+    monkeypatch, status_code, headers, expected_status, expected_retry_after
+):
+    monkeypatch.setenv("HITHINK_API_KEY", "dummy-key")
+
+    class FakeResponse:
+        def __init__(self):
+            self.status_code = status_code
+            self.headers = headers
+
+        def json(self):
+            raise ValueError("not JSON")
+
+    monkeypatch.setattr(hithink_provider.requests, "get", lambda *a, **kw: FakeResponse())
+    result = hithink_provider.search_ticker_name_sync("510300")
+    assert not result.ok
+    assert result.status == expected_status
+    assert result.http_status == status_code
+    assert result.retry_after_seconds == expected_retry_after

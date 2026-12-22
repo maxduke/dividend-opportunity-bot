@@ -346,6 +346,37 @@ def test_parse_tencent_realtime_quote_extracts_fields_and_turnover_fallback():
     fields[30] = "20261222"
     assert parse_tencent_realtime_quote(f'v_sh510300="{"~".join(fields)}";', "510300")["timestamp"] is None
 
+    # Trailing junk or non-ASCII digits must be rejected strictly.
+    fields[30] = "20261222141414junk"
+    assert parse_tencent_realtime_quote(f'v_sh510300="{"~".join(fields)}";', "510300")["timestamp"] is None
+    fields[30] = "２０２６１２２２１４１４１４"
+    assert parse_tencent_realtime_quote(f'v_sh510300="{"~".join(fields)}";', "510300")["timestamp"] is None
+
+
+def test_parse_tencent_realtime_quote_requires_exact_exchange_symbol():
+    from src.tencent_quote import parse_tencent_realtime_quote
+
+    fields = [""] * 40
+    fields[1] = "上证指数"
+    fields[2] = "000001"
+    fields[3] = "3300.12"
+    fields[4] = "3290.00"
+    fields[6] = "100000"
+    fields[30] = "20261222145000"
+    fields[35] = "3300.12/100000/100000000"
+    fields[37] = "10000"
+    sh_index_payload = f'v_sh000001="{"~".join(fields)}";'
+
+    # Querying SZ stock 000001 must NOT accept SH index sh000001.
+    assert parse_tencent_realtime_quote(sh_index_payload, "000001") is None
+
+    fields[1] = "平安银行"
+    fields[3] = "11.50"
+    sz_stock_payload = sh_index_payload + "\n" + f'v_sz000001="{"~".join(fields)}";'
+    parsed = parse_tencent_realtime_quote(sz_stock_payload, "000001")
+    assert parsed is not None
+    assert parsed["price"] == 11.50
+
 
 def test_realtime_quote_prefers_tencent_and_hithink_never_falls_back_to_sina(monkeypatch):
     fields = [""] * 40

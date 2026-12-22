@@ -952,3 +952,145 @@ def test_hithink_etf_long_history_skips_redundant_extension_and_no_akshare_fallb
         m.setattr(data_fetcher.hithink_provider, "notify_hithink_daily_limit", AsyncMock())
         assert asyncio.run(data_fetcher.get_history_data("510300", 550)) is None
         assert asyncio.run(data_fetcher.get_asset_name_with_cache("510300", SimpleNamespace(bot_data={}))) == "资产_510300"
+
+
+def test_post_close_refreshes_intraday_cached_short_and_long_history(monkeypatch, tmp_path):
+    from src import data_fetcher, database, jobs, opportunity
+    from src.market import CHINA_CALENDAR
+
+    if database._conn is not None:
+        database._conn.close()
+        database._conn = None
+    monkeypatch.setattr(database, "DB_FILE", str(tmp_path / "post_close.db"))
+    database.db_init()
+    try:
+        intraday_now = datetime.fromisoformat("2026-12-22T10:00:00+08:00")
+        post_close_now = datetime.fromisoformat("2026-12-22T17:00:00+08:00")
+        dates = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2021-01-01", end_date="2026-12-22")]
+
+        def _frame(count, close_val, fetched_at, days):
+            df = pd.DataFrame(
+                {
+                    "收盘": [close_val] * count,
+                    "开盘": [close_val] * count,
+                    "最高": [close_val] * count,
+                    "最低": [close_val] * count,
+                },
+                index=pd.DatetimeIndex(dates[-count:]),
+            )
+            df.attrs.update(
+                technical_history_days=days,
+                requested_history_days=days,
+                price_basis="qfq",
+                price_basis_asof="2026-12-22",
+                provider="hithink",
+                source="hithink",
+                fetched_at=fetched_at.isoformat(),
+                series_fingerprint=f"fp_{count}_{close_val}_{fetched_at.hour}",
+            )
+            return df
+
+        monkeypatch.setattr(data_fetcher, "MARKET_DATA_PROVIDER", "hithink")
+        monkeypatch.setattr(data_fetcher.hithink_provider, "notify_hithink_daily_limit", AsyncMock())
+        monkeypatch.setattr(data_fetcher, "is_trading_day", lambda _: True)
+
+        # 1. Short history cached intraday at 10:00 (2.0), refreshed post-close at 17:00 (2.1)
+        fetch_calls = []
+
+        async def fake_short_fetch(code, days, price_adjust="qfq"):
+            fetch_calls.append((code, days))
+            if len(fetch_calls) == 1:
+                return _frame(350, 2.0, intraday_now, days)
+            return _frame(350, 2.1, post_close_now, days)
+
+        monkeypatch.setattr(data_fetcher, "get_history_data", fake_short_fetch)
+        ctx = SimpleNamespace(bot_data={})
+        res_morning = asyncio.run(data_fetcher.get_history_data_cached(ctx, "510300", 550, intraday_now))
+        assert float(res_morning["收盘"].iloc[-1]) == 2.0
+
+        # Same intraday memory & SQLite cache MUST refresh after 15:00
+        res_post = asyncio.run(data_fetcher.get_history_data_cached(ctx, "510300", 550, post_close_now))
+        assert len(fetch_calls) == 2
+        assert float(res_post["收盘"].iloc[-1]) == 2.1
+
+        # Subsequent post-close call at 17:10 hits cache without refetching
+        res_again = asyncio.run(
+            data_fetcher.get_history_data_cached(ctx, "510300", 550, post_close_now + timedelta(minutes=10))
+        )
+        assert len(fetch_calls) == 2
+        assert float(res_again["收盘"].iloc[-1]) == 2.1
+
+        # Combined with Tencent 16:14 settlement quote, result uses 2.1 and degraded=False
+        settlement_quote = data_fetcher.RealtimeQuote(2.1, datetime.fromisoformat("2026-12-22T16:14:49+08:00"))
+        series = data_fetcher.build_indicator_close_series(res_post, settlement_quote, post_close_now)
+        assert series.current_price == 2.1
+        assert series.degraded is False
+
+        # 2. Fresh process with SQLite intraday-only cache (10:00) also refreshes at 17:00
+        long_calls = []
+
+        async def fake_long_fetch(code, days, price_adjust="qfq"):
+            long_calls.append((code, days))
+            if len(long_calls) == 1:
+                return _frame(1100, 2.0, intraday_now, days)
+            return _frame(1100, 2.1, post_close_now, days)
+
+        monkeypatch.setattr(data_fetcher, "get_history_data", fake_long_fetch)
+        ctx_long = SimpleNamespace(bot_data={})
+        long_am = asyncio.run(data_fetcher.get_long_history_data_cached(ctx_long, "515180", 1800, intraday_now))
+        assert float(long_am["收盘"].iloc[-1]) == 2.0
+
+        # Simulate restart with empty memory cache at 17:00 -> SQLite intraday row triggers refresh
+        ctx_restart = SimpleNamespace(bot_data={})
+        long_pm = asyncio.run(data_fetcher.get_long_history_data_cached(ctx_restart, "515180", 1800, post_close_now))
+        assert len(long_calls) == 2
+        assert float(long_pm["收盘"].iloc[-1]) == 2.1
+        assert float(ctx_restart.bot_data[data_fetcher.KEY_HIST_CACHE]["515180"]["收盘"].iloc[-1]) == 2.1
+
+        # 3. jobs._load_opportunity_history triggers refresh when cached frame is intraday
+        jobs_ctx = SimpleNamespace(
+            bot_data={
+                data_fetcher.KEY_CACHE_DATE: "2026-12-22",
+                data_fetcher.KEY_CACHE_PROVIDER: "hithink",
+                data_fetcher.KEY_HIST_CACHE: {"510300": _frame(350, 2.0, intraday_now, 550)},
+                data_fetcher.KEY_LONG_HIST_CACHE: {"510300": _frame(1100, 2.0, intraday_now, 1800)},
+            }
+        )
+        short_mock = AsyncMock(return_value=_frame(350, 2.1, post_close_now, 550))
+        long_mock = AsyncMock(return_value=_frame(1100, 2.1, post_close_now, 1800))
+        monkeypatch.setattr(jobs, "ENABLE_DRAWDOWN_DIAGNOSTICS", True)
+        monkeypatch.setattr(jobs, "get_history_data_cached", short_mock)
+        monkeypatch.setattr(jobs, "get_long_history_data_cached", long_mock)
+        asyncio.run(jobs._load_opportunity_history(jobs_ctx, ["510300"], post_close_now))
+        long_mock.assert_awaited_once()
+        short_mock.assert_awaited_once()
+
+        # 4. If post-close refresh fails, evaluate_opportunity retains intraday qfq frame (no zeroed technical score)
+        fail_ctx = SimpleNamespace(
+            bot_data={
+                data_fetcher.KEY_CACHE_DATE: "2026-12-22",
+                data_fetcher.KEY_CACHE_PROVIDER: "hithink",
+                data_fetcher.KEY_HIST_CACHE: {"510880": _frame(350, 2.0, intraday_now, 550)},
+            }
+        )
+        fail_fetch = AsyncMock(return_value=None)
+        monkeypatch.setattr(opportunity, "_now", lambda: post_close_now)
+        monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", False)
+        monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=None))
+        monkeypatch.setattr(data_fetcher, "get_history_data", fail_fetch)
+        rule = {
+            "id": 1,
+            "asset_code": "510880",
+            "asset_name": "红利ETF",
+            "benchmark_code": "000922",
+            "benchmark_name": "中证红利",
+            "min_score": 60,
+        }
+        snap = asyncio.run(
+            opportunity.evaluate_opportunity(rule, fail_ctx, quote=settlement_quote, fetch_quote=False)
+        )
+        fail_fetch.assert_awaited_once()
+        assert snap.price == 2.0
+        assert snap.ma200 is not None
+    finally:
+        database.db_close()
