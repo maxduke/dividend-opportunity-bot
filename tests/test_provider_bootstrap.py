@@ -90,3 +90,25 @@ def test_enabled_proxy_patch_forwards_documented_options(monkeypatch):
             },
         )
     ]
+
+
+def test_hithink_provider_skips_proxy_patch_and_balance_check(monkeypatch):
+    from src import provider_bootstrap, proxy_health
+
+    monkeypatch.setattr(provider_bootstrap, "MARKET_DATA_PROVIDER", "hithink")
+    monkeypatch.setattr(provider_bootstrap, "ENABLE_AKSHARE_PROXY_PATCH", True)
+    monkeypatch.setattr(provider_bootstrap, "AKSHARE_PROXY_AUTH_IP", "")
+    monkeypatch.setattr(provider_bootstrap, "AKSHARE_PROXY_AUTH_TOKEN", "")
+    monkeypatch.setattr(provider_bootstrap, "_installed", False)
+    monkeypatch.setattr(
+        proxy_health,
+        "_fetch_balance",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("balance API must not be called")),
+    )
+
+    assert provider_bootstrap.install_data_provider_patch() is False
+    assert proxy_health.proxy_patch_active() is False
+    status = proxy_health.get_cached_proxy_balance_status()
+    assert status is not None
+    assert status.state == proxy_health.DISABLED
+    assert status.reason == "hithink_provider"

@@ -111,14 +111,26 @@ def test_worker_env_strips_sensitive_tokens(monkeypatch):
 
     monkeypatch.setenv("TELEGRAM_TOKEN", "bot-secret")
     monkeypatch.setenv("AKSHARE_PROXY_AUTH_TOKEN", "proxy-secret")
+    monkeypatch.setenv("HITHINK_API_KEY", "hithink-secret")
+    monkeypatch.setenv("HITHINK_API_KEY_FILE", "/tmp/fake.key")
 
     non_proxy = _worker_env(proxy_active=False)
     assert "TELEGRAM_TOKEN" not in non_proxy
     assert "AKSHARE_PROXY_AUTH_TOKEN" not in non_proxy
+    assert "HITHINK_API_KEY" not in non_proxy
+    assert "HITHINK_API_KEY_FILE" not in non_proxy
 
     with_proxy = _worker_env(proxy_active=True)
     assert "TELEGRAM_TOKEN" not in with_proxy
     assert with_proxy["AKSHARE_PROXY_AUTH_TOKEN"] == "proxy-secret"
+    assert "HITHINK_API_KEY" not in with_proxy
+    assert "HITHINK_API_KEY_FILE" not in with_proxy
+
+    with_hithink = _worker_env(proxy_active=False, hithink_active=True)
+    assert "TELEGRAM_TOKEN" not in with_hithink
+    assert "AKSHARE_PROXY_AUTH_TOKEN" not in with_hithink
+    assert with_hithink["HITHINK_API_KEY"] == "hithink-secret"
+    assert with_hithink["HITHINK_API_KEY_FILE"] == "/tmp/fake.key"
 
 
 def test_call_akshare_enables_proxy_only_for_eastmoney_functions(monkeypatch):

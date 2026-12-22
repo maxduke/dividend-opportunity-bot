@@ -131,11 +131,51 @@ AKSHARE_PROXY_HOOK_DOMAINS = os.getenv(
 AKSHARE_PROXY_BALANCE_CACHE_MINUTES = _parse_float('AKSHARE_PROXY_BALANCE_CACHE_MINUTES', 30.0)
 AKSHARE_PROXY_LOW_BALANCE_THRESHOLD = _parse_float('AKSHARE_PROXY_LOW_BALANCE_THRESHOLD', 0.0)
 
+# --- 行情数据源配置 ---
+MARKET_DATA_PROVIDER = (
+    os.getenv('MARKET_DATA_PROVIDER', 'akshare').strip().lower() or 'akshare'
+)
+VALID_MARKET_DATA_PROVIDERS = frozenset({'akshare', 'hithink'})
+HITHINK_API_KEY = os.getenv('HITHINK_API_KEY', '').strip()
+HITHINK_API_KEY_FILE = os.getenv('HITHINK_API_KEY_FILE', '').strip()
+HITHINK_BASE_URL = (
+    os.getenv('HITHINK_BASE_URL', 'https://fuyao.aicubes.cn').strip().rstrip('/')
+)
+HITHINK_TIMEOUT_SECONDS = _parse_float('HITHINK_TIMEOUT_SECONDS', 15.0)
+HITHINK_MAX_RETRIES = _parse_int('HITHINK_MAX_RETRIES', 3)
+HITHINK_RETRY_BASE_DELAY_SECONDS = _parse_float('HITHINK_RETRY_BASE_DELAY_SECONDS', 1.0)
+HITHINK_MAX_RETRY_DELAY_SECONDS = _parse_float('HITHINK_MAX_RETRY_DELAY_SECONDS', 16.0)
+HITHINK_ETF_MAX_SAFE_DAYS = 1824
+
+
+def resolve_hithink_api_key(
+    env_key: str | None = None,
+    key_file: str | None = None,
+) -> str:
+    """Resolve the HiThink API key from env or an explicit key file without logging it."""
+    key = os.getenv('HITHINK_API_KEY', '') if env_key is None else env_key
+    key = str(key or '').strip()
+    if key:
+        return key
+    path_raw = os.getenv('HITHINK_API_KEY_FILE', '') if key_file is None else key_file
+    path_raw = str(path_raw or '').strip()
+    if not path_raw:
+        return ''
+    try:
+        expanded = os.path.expanduser(path_raw)
+        with open(expanded, 'r', encoding='utf-8') as handle:
+            return handle.read().strip()
+    except OSError:
+        return ''
+
+
 # --- 应用内常量 ---
 KEY_HIST_CACHE = 'hist_data_cache'
 KEY_LONG_HIST_CACHE = 'long_hist_data_cache'
 KEY_NAME_CACHE = 'name_cache'
 KEY_CACHE_DATE = 'cache_date'
+KEY_CACHE_PROVIDER = 'cache_provider'
+KEY_CACHE_REFRESHED_AT = 'cache_refreshed_at'
 KEY_HIST_FAILURE_CACHE = 'hist_failure_cache'
 KEY_LONG_HIST_FAILURE_CACHE = 'long_hist_failure_cache'
 KEY_BROAD_MARKET_CACHE = 'broad_market_cache'
@@ -337,7 +377,39 @@ def validate_config():
             "AKSHARE_PROXY_LOW_BALANCE_THRESHOLD 必须是有限的非负数，"
             f"当前值: {AKSHARE_PROXY_LOW_BALANCE_THRESHOLD}"
         )
-    if ENABLE_AKSHARE_PROXY_PATCH:
+    if MARKET_DATA_PROVIDER not in VALID_MARKET_DATA_PROVIDERS:
+        allowed_providers = ", ".join(sorted(VALID_MARKET_DATA_PROVIDERS))
+        errors.append(
+            f"MARKET_DATA_PROVIDER={MARKET_DATA_PROVIDER!r} 不受支持；允许值为: {allowed_providers}"
+        )
+    if MARKET_DATA_PROVIDER == 'hithink':
+        if not resolve_hithink_api_key(HITHINK_API_KEY, HITHINK_API_KEY_FILE):
+            errors.append(
+                "MARKET_DATA_PROVIDER=hithink 时必须设置 HITHINK_API_KEY 或可读的 HITHINK_API_KEY_FILE"
+            )
+        if not HITHINK_BASE_URL.startswith(('https://', 'http://')):
+            errors.append(
+                f"HITHINK_BASE_URL 必须以 https:// 或 http:// 开头，当前值: {HITHINK_BASE_URL!r}"
+            )
+        if HITHINK_TIMEOUT_SECONDS <= 0:
+            errors.append(
+                f"HITHINK_TIMEOUT_SECONDS 必须 > 0，当前值: {HITHINK_TIMEOUT_SECONDS}"
+            )
+        if HITHINK_MAX_RETRIES < 1:
+            errors.append(
+                f"HITHINK_MAX_RETRIES 必须 >= 1，当前值: {HITHINK_MAX_RETRIES}"
+            )
+        if HITHINK_RETRY_BASE_DELAY_SECONDS < 0:
+            errors.append(
+                "HITHINK_RETRY_BASE_DELAY_SECONDS 必须 >= 0，"
+                f"当前值: {HITHINK_RETRY_BASE_DELAY_SECONDS}"
+            )
+        if HITHINK_MAX_RETRY_DELAY_SECONDS < HITHINK_RETRY_BASE_DELAY_SECONDS:
+            errors.append(
+                "HITHINK_MAX_RETRY_DELAY_SECONDS 必须 >= HITHINK_RETRY_BASE_DELAY_SECONDS，"
+                f"当前值: {HITHINK_MAX_RETRY_DELAY_SECONDS} < {HITHINK_RETRY_BASE_DELAY_SECONDS}"
+            )
+    elif ENABLE_AKSHARE_PROXY_PATCH:
         if not AKSHARE_PROXY_AUTH_TOKEN:
             errors.append("ENABLE_AKSHARE_PROXY_PATCH=true 时必须设置 AKSHARE_PROXY_AUTH_TOKEN")
         if AKSHARE_PROXY_RETRY < 1:
@@ -396,9 +468,24 @@ def log_config():
         f"AKShare代理余额缓存: {AKSHARE_PROXY_BALANCE_CACHE_MINUTES}分钟，"
         f"低余额阈值: {AKSHARE_PROXY_LOW_BALANCE_THRESHOLD}"
     )
-    logger.info(
-        f"AKShare代理补丁: {'开启' if ENABLE_AKSHARE_PROXY_PATCH else '关闭'}"
-        + (f"，内部重试: {AKSHARE_PROXY_RETRY}，快速替换: 关闭" if ENABLE_AKSHARE_PROXY_PATCH else "")
-    )
+    logger.info(f"行情数据源: {MARKET_DATA_PROVIDER}")
+    if MARKET_DATA_PROVIDER == 'hithink':
+        key_configured = bool(resolve_hithink_api_key(HITHINK_API_KEY, HITHINK_API_KEY_FILE))
+        logger.info(
+            f"同花顺 API: {HITHINK_BASE_URL}，API Key: {'已配置' if key_configured else '未配置'}，"
+            f"超时: {HITHINK_TIMEOUT_SECONDS}秒，最大重试: {HITHINK_MAX_RETRIES}"
+        )
+        logger.info("AKShare代理补丁: 已跳过（hithink 模式不启用付费代理）")
+        if ENABLE_DRAWDOWN_DIAGNOSTICS and DRAWDOWN_HISTORY_DAYS > HITHINK_ETF_MAX_SAFE_DAYS:
+            logger.warning(
+                "hithink 模式下 ETF 历史窗口上限为 5 个自然年，"
+                "DRAWDOWN_HISTORY_DAYS=%s 将被自动裁剪。",
+                DRAWDOWN_HISTORY_DAYS,
+            )
+    else:
+        logger.info(
+            f"AKShare代理补丁: {'开启' if ENABLE_AKSHARE_PROXY_PATCH else '关闭'}"
+            + (f"，内部重试: {AKSHARE_PROXY_RETRY}，快速替换: 关闭" if ENABLE_AKSHARE_PROXY_PATCH else "")
+        )
     logger.info(f"每日简报发送时间: {BRIEFING_TIMES_STR} (上海时间)")
     logger.info("--------------------")

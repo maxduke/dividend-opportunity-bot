@@ -130,6 +130,17 @@ python scripts/import_valuation_csv.py --csv history.csv --benchmark SPCLLHCP --
 
 Opportunity 监控始终使用前复权（`qfq`）价格。原始价格仅可用于展示或数据源诊断，不参与 MA200、RSI14 或拥挤度评分。
 
+### 可选的同花顺官方 REST API（`MARKET_DATA_PROVIDER=hithink`）
+
+如需停用付费 `akshare-proxy-patch`，可将行情数据源切换为同花顺官方 REST API（仅使用纯 `requests` GET JSON，不依赖 Node CLI / MCP / DuckDB）：
+
+- `MARKET_DATA_PROVIDER=hithink`（默认仍为 `akshare`）。
+- 必须设置 `HITHINK_API_KEY` 或显式指定 `HITHINK_API_KEY_FILE`（严禁提交 Key；日志、异常和状态输出均不打印 Key）。
+- 启用 `hithink` 后，启动阶段会自动跳过 `akshare-proxy-patch` 安装与余额检查，`/proxy_status` 显示当前数据源状态且不误报代理异常。
+- 接管范围：ETF 前复权日线（固定近 5 个自然年窗口，自动裁剪避免 `code=1003`）、A 股前/后复权日线（近 10 个自然年窗口）、标的中文名解析（按 `thscode` + `asset_type` 精确匹配）；盘中实时报价固定使用腾讯 `qt.gtimg.cn`（不回退新浪，不使用同花顺 snapshot 时间戳）。
+- 保持不变：交易日历（新浪 `calendar_trade_date_hist_sina`）、宽基指数（`index_zh_daily_sina`）、中证估值、10 年国债及 ETF 持仓（`fund_portfolio_hold_em`，14 天缓存）。
+- 本地历史缓存在内存与 SQLite 中按来源（`akshare` / `hithink`）和窗口层级隔离，新数据通过日期覆盖与完整性校验后才原子替换旧缓存。
+
 ### 可选的东方财富代理
 
 项目默认锁定 AKShare `1.20.78`。如果部署环境频繁触发东方财富限流，可安装并显式开启 `akshare-proxy-patch`：
@@ -212,7 +223,7 @@ docker compose up -d --build
 
 ## 数据源与风险说明
 
-- ETF / 股票价格：AKShare `1.18.94`；默认 EastMoney → 新浪 fallback。proxy 开启后，股票或不复权历史优先使用新浪；前复权 ETF 必须通过 EastMoney 获取，确保技术指标口径正确。历史请求按日缓存。
+- ETF / 股票价格：默认 `akshare`（EastMoney → 新浪 fallback；proxy 开启后，股票或不复权历史优先使用新浪，前复权 ETF 通过 EastMoney 获取）；可选 `MARKET_DATA_PROVIDER=hithink`（同花顺官方 REST API，ETF 近 5 年 / A 股近 10 年前复权日线）。盘中实时报价优先腾讯 `qt.gtimg.cn`（`hithink` 模式不回退新浪）。历史请求按日且按来源隔离缓存。
 - CSI / 非中证基准估值：默认通过 AKShare 获取中证指数估值（PE1/PE2、股息率1/股息率2）；预设中证红利基准（`000922` / `930955` / `H30269` / `000015`）会自动通过代表 ETF 持仓免费补充当日 `PB`，使 V2 评分满 100 分同口径对齐；对未在中证收录的标普红利低波50（`SPCLLHCP`，对应 `008163` / `515450`）等基准，免费通过目标 ETF 全持仓结合腾讯行情加权计算股息率、PE 与 PB，并支持通过 `scripts/import_valuation_csv.py` 导入历史估值。
 - China 10Y：优先 ChinaBond（`bond_china_yield`），失败时使用 Sina fallback。
 

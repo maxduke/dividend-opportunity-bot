@@ -824,3 +824,131 @@ def test_long_history_single_flight_and_bounded_extension_and_short_cache_protec
     res_cd = asyncio.run(data_fetcher.get_long_history_data_cached(ctx2, "515180", 1800, now + timedelta(minutes=5)))
     assert res_cd is None
     fail_fetch.assert_awaited_once()
+
+
+def test_history_cache_isolates_providers_and_rejects_partial_replacement(monkeypatch, tmp_path):
+    from src import data_fetcher, database
+    from src.market import CHINA_CALENDAR
+
+    if database._conn is not None:
+        database._conn.close()
+        database._conn = None
+    monkeypatch.setattr(database, "DB_FILE", str(tmp_path / "provider_iso.db"))
+    database.db_init()
+    try:
+        now = datetime.fromisoformat("2026-12-22T16:40:00+08:00")
+        dates = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2024-01-01", end_date="2026-12-22")]
+
+        def _make_df(count, provider, price=4.0):
+            df = pd.DataFrame(
+                {"收盘": [price] * count, "开盘": [price] * count, "最高": [price] * count, "最低": [price] * count},
+                index=pd.DatetimeIndex(dates[-count:]),
+            )
+            df.attrs.update(
+                technical_history_days=550,
+                requested_history_days=550,
+                price_basis="qfq",
+                price_basis_asof="2026-12-22",
+                provider=provider,
+                source=provider,
+                fetched_at=now.isoformat(),
+                series_fingerprint=f"fp_{provider}_{count}",
+            )
+            return df
+
+        full_ak = _make_df(350, "akshare", price=4.0)
+        full_ht = _make_df(350, "hithink", price=4.1)
+        partial_ht = _make_df(260, "hithink", price=4.2)  # < 90% of 350 -> rejected
+
+        # 1. Populate akshare cache
+        monkeypatch.setattr(data_fetcher, "MARKET_DATA_PROVIDER", "akshare")
+        monkeypatch.setattr(data_fetcher, "get_history_data", AsyncMock(return_value=full_ak))
+        ctx = SimpleNamespace(bot_data={})
+        res_ak = asyncio.run(data_fetcher.get_history_data_cached(ctx, "510300", 550, now))
+        assert res_ak.attrs["provider"] == "akshare"
+
+        # 2. Switch to hithink: must NOT reuse akshare memory or SQLite cache!
+        monkeypatch.setattr(data_fetcher, "MARKET_DATA_PROVIDER", "hithink")
+        ht_fetch = AsyncMock(return_value=full_ht)
+        monkeypatch.setattr(data_fetcher, "get_history_data", ht_fetch)
+        monkeypatch.setattr(data_fetcher.hithink_provider, "notify_hithink_daily_limit", AsyncMock())
+        res_ht = asyncio.run(data_fetcher.get_history_data_cached(ctx, "510300", 550, now))
+        assert res_ht.attrs["provider"] == "hithink"
+        ht_fetch.assert_awaited_once()
+
+        # 3. Force /refresh and simulate partial/truncated return: old SQLite & memory cache must stay intact!
+        ctx.bot_data[data_fetcher.KEY_CACHE_REFRESHED_AT] = now + timedelta(minutes=1)
+        ctx.bot_data[data_fetcher.KEY_HIST_CACHE] = {}
+        monkeypatch.setattr(data_fetcher, "get_history_data", AsyncMock(return_value=partial_ht))
+        res_after_partial = asyncio.run(
+            data_fetcher.get_history_data_cached(ctx, "510300", 550, now + timedelta(minutes=2))
+        )
+        assert res_after_partial is None
+        meta, bars = database.load_price_history_cache("510300", "hithink", "short")
+        assert meta["obs_count"] == 350
+        assert len(bars) == 350
+
+        # 4. Restart with clean memory (same day, no refresh marker) loads validated hithink cache from SQLite.
+        fresh_ctx = SimpleNamespace(bot_data={})
+        no_call = AsyncMock(side_effect=AssertionError("must hit persisted SQLite cache"))
+        monkeypatch.setattr(data_fetcher, "get_history_data", no_call)
+        res_reloaded = asyncio.run(data_fetcher.get_history_data_cached(fresh_ctx, "510300", 550, now + timedelta(minutes=3)))
+        assert res_reloaded is not None
+        assert res_reloaded.attrs["provider"] == "hithink"
+        assert len(res_reloaded) == 350
+    finally:
+        database.db_close()
+
+
+def test_hithink_etf_long_history_skips_redundant_extension_and_no_akshare_fallback(monkeypatch):
+    from src import data_fetcher
+    from src.market import CHINA_CALENDAR
+
+    now = datetime.fromisoformat("2026-12-22T16:40:00+08:00")
+    dates = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2022-01-01", end_date="2026-12-22")]
+    df_900 = pd.DataFrame({"收盘": [1.5] * 900}, index=pd.DatetimeIndex(dates[-900:]))
+    df_900.attrs.update(
+        technical_history_days=1800,
+        requested_history_days=1800,
+        window_clamped=True,
+        price_basis="qfq",
+        price_basis_asof="2026-12-22",
+        provider="hithink",
+        source="hithink",
+        fetched_at=now.isoformat(),
+    )
+    calls = []
+
+    async def fake_hist(code, days, price_adjust="qfq"):
+        calls.append((code, days))
+        return df_900
+
+    monkeypatch.setattr(data_fetcher, "MARKET_DATA_PROVIDER", "hithink")
+    with monkeypatch.context() as m:
+        m.setattr(data_fetcher, "get_history_data", fake_hist)
+        m.setattr(data_fetcher.hithink_provider, "notify_hithink_daily_limit", AsyncMock())
+        ctx = SimpleNamespace(bot_data={})
+        res = asyncio.run(data_fetcher.get_long_history_data_cached(ctx, "515450", 1800, now))
+    assert res is not None
+    assert len(calls) == 1  # window_clamped=True skips redundant second call
+
+    # Fail-closed: hithink history & name failure never fall back to AKShare/Sina.
+    with monkeypatch.context() as m:
+        m.setattr(
+            data_fetcher,
+            "_call_akshare",
+            AsyncMock(side_effect=AssertionError("must never call AKShare in hithink mode")),
+        )
+        m.setattr(
+            data_fetcher.hithink_provider,
+            "fetch_history_dataframe",
+            AsyncMock(return_value=(None, False)),
+        )
+        m.setattr(
+            data_fetcher.hithink_provider,
+            "fetch_ticker_name",
+            AsyncMock(return_value=None),
+        )
+        m.setattr(data_fetcher.hithink_provider, "notify_hithink_daily_limit", AsyncMock())
+        assert asyncio.run(data_fetcher.get_history_data("510300", 550)) is None
+        assert asyncio.run(data_fetcher.get_asset_name_with_cache("510300", SimpleNamespace(bot_data={}))) == "资产_510300"
