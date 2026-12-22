@@ -125,6 +125,35 @@ def db_init():
                 PRIMARY KEY (etf_code, stock_code)
             )''')
             cursor.execute('''
+            CREATE TABLE IF NOT EXISTS price_history_meta (
+                asset_code TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                window_tier TEXT NOT NULL,
+                price_basis TEXT NOT NULL,
+                price_basis_asof TEXT NOT NULL,
+                requested_days INTEGER NOT NULL,
+                first_date TEXT NOT NULL,
+                last_date TEXT NOT NULL,
+                obs_count INTEGER NOT NULL,
+                series_fingerprint TEXT,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (asset_code, provider, window_tier)
+            )''')
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS price_history_bars (
+                asset_code TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                window_tier TEXT NOT NULL,
+                trade_date TEXT NOT NULL,
+                open REAL,
+                high REAL,
+                low REAL,
+                close REAL NOT NULL,
+                volume REAL,
+                amount REAL,
+                PRIMARY KEY (asset_code, provider, window_tier, trade_date)
+            )''')
+            cursor.execute('''
             CREATE TABLE IF NOT EXISTS macro_yield_snapshots (
                 yield_date TEXT PRIMARY KEY,
                 cn10y REAL NOT NULL,
@@ -378,6 +407,106 @@ def delete_opportunity_rule(user_id: int, rule_id: int) -> None:
                 )
         except sqlite3.Error:
             logger.exception("删除机会规则失败 rule_id=%s", rule_id)
+            raise
+
+
+def is_db_ready() -> bool:
+    """Return True only when a database connection has already been initialized."""
+    with _lock:
+        return _conn is not None
+
+
+def load_price_history_cache(
+    asset_code: str,
+    provider: str,
+    window_tier: str,
+) -> Optional[tuple[dict, list[dict]]]:
+    """Load persisted history metadata and bars strictly for one provider and tier."""
+    with _lock:
+        if _conn is None:
+            return None
+        try:
+            meta_row = _conn.execute(
+                """
+                SELECT asset_code, provider, window_tier, price_basis, price_basis_asof,
+                       requested_days, first_date, last_date, obs_count,
+                       series_fingerprint, fetched_at
+                FROM price_history_meta
+                WHERE asset_code = ? AND provider = ? AND window_tier = ?
+                """,
+                (str(asset_code), str(provider), str(window_tier)),
+            ).fetchone()
+            if meta_row is None:
+                return None
+            bar_rows = _conn.execute(
+                """
+                SELECT trade_date, open, high, low, close, volume, amount
+                FROM price_history_bars
+                WHERE asset_code = ? AND provider = ? AND window_tier = ?
+                ORDER BY trade_date ASC
+                """,
+                (str(asset_code), str(provider), str(window_tier)),
+            ).fetchall()
+            if not bar_rows:
+                return None
+            return dict(meta_row), [dict(row) for row in bar_rows]
+        except sqlite3.Error as exc:
+            logger.warning(
+                "读取本地历史行情缓存失败 asset=%s provider=%s tier=%s: %s",
+                asset_code,
+                provider,
+                window_tier,
+                exc,
+            )
+            return None
+
+
+def replace_price_history_cache(
+    asset_code: str,
+    provider: str,
+    window_tier: str,
+    meta_row: tuple,
+    bar_rows: list[tuple],
+) -> None:
+    """Atomically replace cached history bars and metadata in one transaction."""
+    with _lock:
+        conn = _get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    DELETE FROM price_history_bars
+                    WHERE asset_code = ? AND provider = ? AND window_tier = ?
+                    """,
+                    (str(asset_code), str(provider), str(window_tier)),
+                )
+                if bar_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO price_history_bars (
+                            asset_code, provider, window_tier, trade_date,
+                            open, high, low, close, volume, amount
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        bar_rows,
+                    )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO price_history_meta (
+                        asset_code, provider, window_tier, price_basis, price_basis_asof,
+                        requested_days, first_date, last_date, obs_count,
+                        series_fingerprint, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    meta_row,
+                )
+        except sqlite3.Error:
+            logger.exception(
+                "原子更新历史行情缓存失败 asset=%s provider=%s tier=%s",
+                asset_code,
+                provider,
+                window_tier,
+            )
             raise
 
 

@@ -306,3 +306,159 @@ def test_tz_aware_history_index_appends_today_quote_without_type_error(monkeypat
 
     assert result.spot_used
     assert list(result.closes) == [100.0, 101.0]
+
+
+def test_parse_tencent_realtime_quote_extracts_fields_and_turnover_fallback():
+    from src.tencent_quote import parse_tencent_realtime_quote
+
+    # Build a 40-field payload matching live qt.gtimg.cn layout.
+    fields = [""] * 40
+    fields[1] = "沪深300ETF华泰柏瑞"
+    fields[2] = "510300"
+    fields[3] = "4.032"
+    fields[4] = "4.065"
+    fields[6] = "48409245"
+    fields[30] = "20261222145005"
+    fields[35] = "4.032/48409245/19559191869"
+    fields[37] = "1955919"
+    payload = f'v_sh510300="{"~".join(fields)}";'
+
+    parsed = parse_tencent_realtime_quote(payload, "510300")
+    assert parsed == {
+        "price": 4.032,
+        "timestamp": datetime(2026, 12, 22, 14, 50, 5, tzinfo=TZ),
+        "prev_close": 4.065,
+        "volume": 4840924500.0,
+        "turnover": 19559191869.0,
+        "source": "tencent",
+    }
+
+    # Missing exact turnover segment in field 35 falls back to field 37 (万元 * 10000).
+    fields[35] = ""
+    payload_fallback = f'v_sh510300="{"~".join(fields)}";'
+    parsed_fb = parse_tencent_realtime_quote(payload_fallback, "510300")
+    assert parsed_fb["turnover"] == 19559190000.0
+
+    # Code mismatch rejected.
+    assert parse_tencent_realtime_quote(payload, "515180") is None
+
+    # Invalid / short timestamp yields None instead of synthesizing wall-clock time.
+    fields[30] = "20261222"
+    assert parse_tencent_realtime_quote(f'v_sh510300="{"~".join(fields)}";', "510300")["timestamp"] is None
+
+    # Trailing junk or non-ASCII digits must be rejected strictly.
+    fields[30] = "20261222141414junk"
+    assert parse_tencent_realtime_quote(f'v_sh510300="{"~".join(fields)}";', "510300")["timestamp"] is None
+    fields[30] = "２０２６１２２２１４１４１４"
+    assert parse_tencent_realtime_quote(f'v_sh510300="{"~".join(fields)}";', "510300")["timestamp"] is None
+
+
+def test_parse_tencent_realtime_quote_requires_exact_exchange_symbol():
+    from src.tencent_quote import parse_tencent_realtime_quote
+
+    fields = [""] * 40
+    fields[1] = "上证指数"
+    fields[2] = "000001"
+    fields[3] = "3300.12"
+    fields[4] = "3290.00"
+    fields[6] = "100000"
+    fields[30] = "20261222145000"
+    fields[35] = "3300.12/100000/100000000"
+    fields[37] = "10000"
+    sh_index_payload = f'v_sh000001="{"~".join(fields)}";'
+
+    # Querying SZ stock 000001 must NOT accept SH index sh000001.
+    assert parse_tencent_realtime_quote(sh_index_payload, "000001") is None
+
+    fields[1] = "平安银行"
+    fields[3] = "11.50"
+    sz_stock_payload = sh_index_payload + "\n" + f'v_sz000001="{"~".join(fields)}";'
+    parsed = parse_tencent_realtime_quote(sz_stock_payload, "000001")
+    assert parsed is not None
+    assert parsed["price"] == 11.50
+
+
+def test_realtime_quote_prefers_tencent_and_hithink_never_falls_back_to_sina(monkeypatch):
+    fields = [""] * 40
+    fields[2] = "510300"
+    fields[3] = "4.032"
+    fields[4] = "4.065"
+    fields[6] = "1000"
+    fields[30] = "20261222145000"
+    fields[35] = "4.032/1000/403200"
+    fields[37] = "40.32"
+    tencent_text = f'v_sh510300="{"~".join(fields)}";'
+
+    calls = []
+
+    async def fake_tencent_ok(fn, *args, **kwargs):
+        calls.append(fn.__name__)
+        return tencent_text
+
+    monkeypatch.setattr(data_fetcher, "MARKET_DATA_PROVIDER", "hithink")
+    monkeypatch.setattr(data_fetcher, "_call_akshare", fake_tencent_ok)
+    quote = asyncio.run(data_fetcher._fetch_single_realtime_quote("510300"))
+    assert quote == data_fetcher.RealtimeQuote(4.032, datetime(2026, 12, 22, 14, 50, tzinfo=TZ))
+    assert quote.volume == 100000.0
+    assert quote.turnover == 403200.0
+    assert quote.source == "tencent"
+    assert calls == ["fetch_tencent_realtime_quote_sync"]
+
+    # When Tencent fails in hithink mode, Sina must never be called.
+    calls.clear()
+
+    async def fake_tencent_fail(fn, *args, **kwargs):
+        calls.append(fn.__name__)
+        return None
+
+    monkeypatch.setattr(data_fetcher, "_call_akshare", fake_tencent_fail)
+    monkeypatch.setattr(data_fetcher, "FETCH_RETRY_ATTEMPTS", 1)
+    assert asyncio.run(data_fetcher._fetch_single_realtime_quote("510300")) is None
+    assert calls == ["fetch_tencent_realtime_quote_sync"]
+
+    # In akshare mode, Tencent failure falls back to Sina.
+    calls.clear()
+    sina_df = pd.DataFrame({"close": [4.05], "day": ["2026-12-22 14:50:00"]})
+
+    async def fake_fallback(fn, *args, **kwargs):
+        calls.append(fn.__name__)
+        if fn.__name__ == "fetch_tencent_realtime_quote_sync":
+            return None
+        return sina_df
+
+    monkeypatch.setattr(data_fetcher, "MARKET_DATA_PROVIDER", "akshare")
+    monkeypatch.setattr(data_fetcher, "_call_akshare", fake_fallback)
+    fallback_quote = asyncio.run(data_fetcher._fetch_single_realtime_quote("510300"))
+    assert fallback_quote == data_fetcher.RealtimeQuote(4.05, datetime(2026, 12, 22, 14, 50, tzinfo=TZ))
+    assert fallback_quote.source == "sina"
+    assert calls == ["fetch_tencent_realtime_quote_sync", "stock_zh_a_hist_min_sina"]
+
+
+def test_post_close_confirmed_bar_avoids_false_degraded_from_settlement_quote(monkeypatch):
+    _trading_day(monkeypatch)
+    now = datetime(2026, 12, 22, 16, 40, tzinfo=TZ)
+    settlement_quote = data_fetcher.RealtimeQuote(4.032, datetime(2026, 12, 22, 16, 14, 49, tzinfo=TZ))
+
+    # Confirmed post-close bar fetched >= 15:00 -> OK (not degraded)
+    confirmed = _history(["2026-12-21", "2026-12-22"], [4.065, 4.032], asof="2026-12-22")
+    confirmed.attrs["fetched_at"] = "2026-12-22T16:35:00+08:00"
+    res_ok = data_fetcher.build_indicator_close_series(confirmed, settlement_quote, now)
+    assert not res_ok.degraded
+    assert not res_ok.spot_used
+    assert res_ok.current_price == 4.032
+    assert res_ok.price_date.isoformat() == "2026-12-22"
+
+    # Partial intraday bar fetched < 15:00 -> stays degraded
+    partial = _history(["2026-12-21", "2026-12-22"], [4.065, 4.050], asof="2026-12-22")
+    partial.attrs["fetched_at"] = "2026-12-22T14:55:00+08:00"
+    res_partial = data_fetcher.build_indicator_close_series(partial, settlement_quote, now)
+    assert res_partial.degraded
+    assert not res_partial.spot_used
+
+    # Missing today bar with 16:14 quote -> stays degraded
+    yesterday = _history(["2026-12-21"], [4.065], asof="2026-12-22")
+    yesterday.attrs["fetched_at"] = "2026-12-22T16:35:00+08:00"
+    res_yday = data_fetcher.build_indicator_close_series(yesterday, settlement_quote, now)
+    assert res_yday.degraded
+    assert not res_yday.spot_used
+    assert res_yday.current_price == 4.065

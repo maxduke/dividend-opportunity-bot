@@ -11,6 +11,7 @@ from .config import (
     AKSHARE_PROXY_HOOK_DOMAINS,
     AKSHARE_PROXY_RETRY,
     ENABLE_AKSHARE_PROXY_PATCH,
+    MARKET_DATA_PROVIDER,
 )
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,7 @@ _installed = False
 
 def _sync_health_settings() -> None:
     """Keep bootstrap's patchable config view aligned with the health adapter."""
+    proxy_health.MARKET_DATA_PROVIDER = MARKET_DATA_PROVIDER
     proxy_health.ENABLE_AKSHARE_PROXY_PATCH = ENABLE_AKSHARE_PROXY_PATCH
     proxy_health.AKSHARE_PROXY_AUTH_IP = AKSHARE_PROXY_AUTH_IP
     proxy_health.AKSHARE_PROXY_AUTH_TOKEN = AKSHARE_PROXY_AUTH_TOKEN
@@ -28,6 +30,12 @@ def install_data_provider_patch() -> bool:
     """Enable the opt-in EastMoney proxy patch before provider modules load."""
     global _installed
     _sync_health_settings()
+    if MARKET_DATA_PROVIDER == "hithink":
+        _installed = False
+        proxy_health.set_proxy_patch_active(False)
+        proxy_health.check_proxy_balance(force=True)
+        logger.info("[PROVIDER] MARKET_DATA_PROVIDER=hithink，已跳过 akshare-proxy-patch 安装与余额检查")
+        return False
     if not ENABLE_AKSHARE_PROXY_PATCH:
         _installed = False
         proxy_health.check_proxy_balance(force=True)

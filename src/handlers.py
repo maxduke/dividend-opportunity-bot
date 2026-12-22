@@ -31,12 +31,14 @@ from .config import (
     KEY_BROAD_MARKET_CACHE,
     KEY_BROAD_MARKET_FAILURE_AT,
     KEY_CACHE_DATE,
+    KEY_CACHE_REFRESHED_AT,
     KEY_HIST_CACHE,
     KEY_HIST_FAILURE_CACHE,
     KEY_LONG_HIST_CACHE,
     KEY_LONG_HIST_FAILURE_CACHE,
     KEY_QUOTE_FAILURE_COUNTS,
     KEY_QUOTE_FAILURE_NOTIFIED,
+    MARKET_DATA_PROVIDER,
     OPPORTUNITY_ALERT_THRESHOLD,
     OPPORTUNITY_LEVEL_LABELS,
     PRICE_ADJUSTMENT,
@@ -63,6 +65,7 @@ from .opportunity import (
     save_opportunity_snapshot,
     snapshot_is_valid_monitor_baseline,
 )
+from . import hithink_provider
 from .presets import AssetPreset, get_asset_preset
 from .proxy_health import (
     POSITIVE,
@@ -808,6 +811,39 @@ async def _proxy_status_command(update, context, args, work=None):
             return "正确格式：/proxy_status [refresh]"
         await update.message.reply_text("正确格式：/proxy_status [refresh]")
         return
+    if MARKET_DATA_PROVIDER == "hithink":
+        rt = hithink_provider.get_runtime_status()
+        if rt.get("daily_limited"):
+            until = rt.get("suppressed_until")
+            until_text = (
+                until.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M (+08:00)")
+                if until is not None
+                else "次日 00:00 (+08:00)"
+            )
+            hithink_state = f"已触发当日限额，抑制至 {until_text}"
+            history_state = "当日限额抑制中（保留本地缓存）"
+        elif rt.get("state") == "ERROR":
+            err_code = rt.get("last_error_status") or "unknown"
+            hithink_state = f"最近请求异常（{err_code}）"
+            history_state = "同花顺前复权（近 5 年窗口，最近请求异常时保留本地缓存）"
+        else:
+            hithink_state = "正常"
+            history_state = "同花顺前复权（近 5 年窗口）"
+        lines = [
+            "数据源与代理状态",
+            "",
+            "行情数据源：同花顺官方 API (hithink)",
+            "盘中实时报价：腾讯行情 (qt.gtimg.cn)",
+            "AKShare Proxy：已跳过（hithink 模式不使用付费代理）",
+            f"同花顺状态：{hithink_state}",
+            "",
+            f"ETF 复权历史状态：{history_state}",
+        ]
+        if work:
+            work.check()
+            return "\n".join(lines)
+        await update.message.reply_text("\n".join(lines))
+        return
     status = await check_proxy_balance_async(force=bool(args))
     await notify_proxy_health(context.bot)
     checked_at = status.checked_at.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M %z")
@@ -864,6 +900,7 @@ async def refresh_cache_command(update: Update, context: ContextTypes.DEFAULT_TY
     context.bot_data[KEY_BROAD_MARKET_CACHE] = {}
     context.bot_data[KEY_BROAD_MARKET_FAILURE_AT] = {}
     context.bot_data[KEY_CACHE_DATE] = None
+    context.bot_data[KEY_CACHE_REFRESHED_AT] = datetime.now(SHANGHAI_TZ)
     context.bot_data.pop(VALUATION_FAILURE_CACHE_KEY, None)
     context.bot_data.pop(BOND_FAILURE_CACHE_KEY, None)
     context.bot_data.pop(BOND_LAST_FETCH_KEY, None)

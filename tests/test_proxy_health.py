@@ -17,6 +17,7 @@ def reset_proxy_health(monkeypatch):
     proxy_health._cache_identity = None
     proxy_health._patch_active = False
     proxy_health.last_notified_proxy_health_state = None
+    monkeypatch.setattr(proxy_health, "MARKET_DATA_PROVIDER", "akshare")
     monkeypatch.setattr(proxy_health, "ENABLE_AKSHARE_PROXY_PATCH", False)
     monkeypatch.setattr(proxy_health, "AKSHARE_PROXY_AUTH_IP", "127.0.0.1")
     monkeypatch.setattr(proxy_health, "AKSHARE_PROXY_AUTH_TOKEN", "secret-token")
@@ -314,6 +315,24 @@ def test_slow_balance_fetch_does_not_block_state_readers(monkeypatch):
         release.set()
         worker.join(timeout=2)
     assert proxy_health.get_cached_proxy_balance_status().state == proxy_health.POSITIVE
+
+
+def test_hithink_provider_disables_proxy_health_and_alerts(monkeypatch):
+    from src import proxy_health
+
+    monkeypatch.setattr(proxy_health, "MARKET_DATA_PROVIDER", "hithink")
+    monkeypatch.setattr(proxy_health, "ENABLE_AKSHARE_PROXY_PATCH", True)
+    monkeypatch.setattr(
+        proxy_health.requests,
+        "get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not call proxy balance")),
+    )
+    status = proxy_health.check_proxy_balance(force=True)
+    assert status.state == proxy_health.DISABLED
+    assert status.reason == "hithink_provider"
+    bot = SimpleNamespace(send_message=_AsyncRecorder())
+    assert asyncio.run(proxy_health.notify_proxy_health(bot, startup=True)) is False
+    assert bot.send_message.calls == []
 
 
 class _AsyncRecorder:

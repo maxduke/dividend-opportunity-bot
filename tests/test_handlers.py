@@ -540,3 +540,62 @@ def test_briefing_smart_mode_command_and_guidance(monkeypatch):
     assert "静默巡检（达标/异常才推）" in text
     assert "当前仅支持手动查询" not in text
     assert markup is None
+
+
+def test_proxy_status_in_hithink_mode_reports_provider_without_proxy_check(monkeypatch):
+    from src import handlers, hithink_provider
+
+    reply = AsyncMock()
+    update = SimpleNamespace(message=SimpleNamespace(reply_text=reply))
+    context = SimpleNamespace(args=[], bot=SimpleNamespace(send_message=AsyncMock()))
+    monkeypatch.setattr(handlers, "MARKET_DATA_PROVIDER", "hithink")
+    monkeypatch.setattr(
+        handlers,
+        "check_proxy_balance_async",
+        AsyncMock(side_effect=AssertionError("must not call proxy balance in hithink mode")),
+    )
+    monkeypatch.setattr(
+        handlers,
+        "notify_proxy_health",
+        AsyncMock(side_effect=AssertionError("must not notify proxy health in hithink mode")),
+    )
+    monkeypatch.setattr(
+        hithink_provider,
+        "get_runtime_status",
+        lambda: {"state": "OK", "daily_limited": False, "suppressed_until": None, "last_error_status": None},
+    )
+
+    asyncio.run(handlers._proxy_status_command(update, context, ()))
+    text = reply.await_args.args[0]
+    assert "同花顺官方 API (hithink)" in text
+    assert "腾讯行情 (qt.gtimg.cn)" in text
+    assert "已跳过" in text
+    assert "正常" in text
+
+    # Daily-limited state
+    monkeypatch.setattr(
+        hithink_provider,
+        "get_runtime_status",
+        lambda: {
+            "state": "DAILY_LIMITED",
+            "daily_limited": True,
+            "suppressed_until": datetime(2026, 12, 23, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+            "last_error_status": "daily_limited",
+        },
+    )
+    asyncio.run(handlers._proxy_status_command(update, context, ()))
+    limited_text = reply.await_args.args[0]
+    assert "当日限额" in limited_text
+    assert "2026-12-23 00:00 (+08:00)" in limited_text
+    assert "保留本地缓存" in limited_text
+
+
+def test_refresh_cache_sets_refreshed_at_marker(monkeypatch):
+    from src import handlers
+    from src.config import KEY_CACHE_REFRESHED_AT
+
+    reply = AsyncMock()
+    update = SimpleNamespace(message=SimpleNamespace(reply_text=reply))
+    context = SimpleNamespace(bot_data={})
+    asyncio.run(handlers.refresh_cache_command.__wrapped__(update, context))
+    assert isinstance(context.bot_data[KEY_CACHE_REFRESHED_AT], datetime)

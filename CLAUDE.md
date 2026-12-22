@@ -13,8 +13,10 @@ src/
 ├── main.py            # 入口：配置验证 → DB 初始化 → 注册 handlers/jobs → run_polling
 ├── config.py          # 环境变量加载、值范围验证、常量定义、日志配置
 ├── database.py        # SQLite 持久连接 + threading.Lock 保护，白名单 CRUD
-├── data_fetcher.py    # 数据获取（东方财富/新浪双源容灾）、价格缓存
-├── provider_bootstrap.py # 可选 akshare-proxy-patch 启动配置
+├── data_fetcher.py    # 数据获取（AKShare / HiThink 双源隔离、腾讯实时行情）、缓存与完整性校验
+├── hithink_provider.py # 可选同花顺官方 REST API 适配器（纯 requests + ADR 0007 隔离）
+├── tencent_quote.py   # 腾讯 qt.gtimg.cn 盘中实时报价拉取与严格解析
+├── provider_bootstrap.py # 可选 akshare-proxy-patch 启动配置（hithink 模式自动跳过）
 ├── valuation_fetcher.py # 指数估值（中证/ETF持仓加权/CSV导入）与中国十年国债获取、缓存、持久化
 ├── presets.py         # 经核实的场外联接代理、场内ETF与估值基准预设注册表
 ├── metrics.py         # Opportunity V1/V2 指标与评分纯函数

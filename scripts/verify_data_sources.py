@@ -208,7 +208,15 @@ def _isolated_worker(queue, operation: str, args: tuple):
                 "price_basis": None if frame is None else frame.attrs.get("price_basis"),
                 "price_basis_asof": None if frame is None else frame.attrs.get("price_basis_asof"),
                 "latest_history_date": _latest_history_date(frame),
+                "provider": None if frame is None else frame.attrs.get("provider"),
             }))
+        elif operation == "hithink_name":
+            import asyncio
+
+            from src.hithink_provider import fetch_ticker_name
+
+            name = asyncio.run(fetch_ticker_name(args[0]))
+            queue.put((bool(name), {"code": args[0], "name": name}))
         elif operation == "price":
             import asyncio
 
@@ -258,13 +266,17 @@ def _isolated_worker(queue, operation: str, args: tuple):
             close = pd.to_numeric(frame[close_column], errors="coerce").dropna()
             queue.put((not close.empty, {"latest": None if close.empty else close.iloc[-1]}))
     except Exception as exc:  # noqa: BLE001 - sanitize untrusted provider errors
-        # Proxy errors may contain request details.  Keep credentials and
-        # provider URLs out of the diagnostic output entirely.
+        # Proxy/provider errors may contain request details or API keys. Keep
+        # credentials and provider URLs out of diagnostic output entirely.
+        from src.config import MARKET_DATA_PROVIDER
+
         queue.put((
             False,
             "provider request failed"
-            if operation.startswith("proxy_") or patch_active
-            else str(exc),
+            if operation.startswith(("proxy_", "hithink_"))
+            or patch_active
+            or MARKET_DATA_PROVIDER == "hithink"
+            else type(exc).__name__ if operation in {"history", "price"} else str(exc),
         ))
 
 
@@ -305,8 +317,29 @@ def _check_asset(asset_code: str, timeout: int) -> tuple[bool, bool]:
         f"price={quote['price']} timestamp={quote['timestamp']}"
         if price_ok else str(quote)
     )
-    _result("Sina realtime", price_ok, detail)
+    from src.config import MARKET_DATA_PROVIDER
+
+    price_label = "Tencent realtime" if MARKET_DATA_PROVIDER == "hithink" else "Realtime quote"
+    _result(price_label, price_ok, detail)
     return history_ok, price_ok
+
+
+def _check_hithink_interfaces(timeout: int) -> bool:
+    name_ok, name_info = _isolated_call("hithink_name", "000001", timeout=timeout)
+    resolved = name_info.get("name") if isinstance(name_info, dict) else None
+    name_ok = bool(name_ok and resolved == "平安银行")
+    _result("HiThink name", name_ok, f"000001 -> {resolved}")
+
+    stock_ok, stock_hist = _isolated_call("history", "600000", timeout=timeout)
+    valid = int(stock_hist.get("valid", 0)) if stock_ok and isinstance(stock_hist, dict) else 0
+    basis = stock_hist.get("price_basis") if isinstance(stock_hist, dict) else None
+    stock_ok = bool(stock_ok and valid > 252 and basis == "qfq")
+    _result(
+        "HiThink A-share",
+        stock_ok,
+        f"valid_closes={valid} price_basis={basis}",
+    )
+    return name_ok and stock_ok
 
 
 def _check_proxy_interfaces(asset_code: str, timeout: int, include_extra: bool = False) -> bool:
@@ -433,14 +466,18 @@ def main() -> int:
         return 0 if proxy_ok else 1
 
     history_ok, price_ok = _check_asset(args.asset_code, args.timeout)
-    from src.config import ENABLE_AKSHARE_PROXY_PATCH
+    from src.config import ENABLE_AKSHARE_PROXY_PATCH, MARKET_DATA_PROVIDER
 
-    proxy_ok = (
-        _check_proxy_interfaces(
-            args.asset_code, args.timeout, include_extra=args.test_proxy_interfaces
+    if MARKET_DATA_PROVIDER == "hithink":
+        _result("Proxy checks", True, "SKIP: MARKET_DATA_PROVIDER=hithink")
+        proxy_ok = _check_hithink_interfaces(args.timeout)
+    else:
+        proxy_ok = (
+            _check_proxy_interfaces(
+                args.asset_code, args.timeout, include_extra=args.test_proxy_interfaces
+            )
+            if ENABLE_AKSHARE_PROXY_PATCH else True
         )
-        if ENABLE_AKSHARE_PROXY_PATCH else True
-    )
     csi_ok = _check_csi(args.benchmark_code, args.timeout)
     bond_ok = _check_cn10y(args.timeout)
     fallback_ok = _check_fallback(args.timeout) if args.test_fallback else True

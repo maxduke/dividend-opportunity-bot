@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Dict, List, Optional, Tuple, Union
 from zoneinfo import ZoneInfo
@@ -14,6 +14,7 @@ import pandas as pd
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
+from . import database, hithink_provider
 from .config import (
     ADMIN_USER_ID,
     AKSHARE_CALL_TIMEOUT_SECONDS,
@@ -26,9 +27,12 @@ from .config import (
     FETCH_RETRY_ATTEMPTS,
     FETCH_RETRY_DELAY_SECONDS,
     HISTORY_FAILURE_COOLDOWN_MINUTES,
+    HITHINK_ETF_MAX_SAFE_DAYS,
     KEY_BROAD_MARKET_CACHE,
     KEY_BROAD_MARKET_FAILURE_AT,
     KEY_CACHE_DATE,
+    KEY_CACHE_PROVIDER,
+    KEY_CACHE_REFRESHED_AT,
     KEY_HIST_CACHE,
     KEY_HIST_FAILURE_CACHE,
     KEY_LONG_HIST_CACHE,
@@ -36,6 +40,7 @@ from .config import (
     KEY_NAME_CACHE,
     KEY_QUOTE_FAILURE_COUNTS,
     KEY_QUOTE_FAILURE_NOTIFIED,
+    MARKET_DATA_PROVIDER,
     PRICE_ADJUSTMENT,
     REQUEST_INTERVAL_SECONDS,
     RSI_PERIOD,
@@ -49,6 +54,10 @@ from .proxy_health import (
     check_proxy_balance_async,
     notify_proxy_health,
     proxy_patch_active,
+)
+from .tencent_quote import (
+    fetch_tencent_realtime_quote_sync,
+    parse_tencent_realtime_quote,
 )
 from .utils import get_sina_symbol, normalize_hist_df
 
@@ -68,6 +77,10 @@ class RealtimeQuote:
 
     price: float
     timestamp: Optional[datetime] = None
+    prev_close: Optional[float] = field(default=None, compare=False)
+    volume: Optional[float] = field(default=None, compare=False)
+    turnover: Optional[float] = field(default=None, compare=False)
+    source: Optional[str] = field(default=None, compare=False)
 
 
 @dataclass
@@ -267,6 +280,17 @@ def build_indicator_close_series(
             closes = closes.sort_index()
         return IndicatorPriceSeries(closes, quote_obj.price, today, True, False, None)
 
+    if current.time() >= time(15, 0) and latest_date == today:
+        fetched_at = _to_shanghai_datetime(hist_df.attrs.get("fetched_at"))
+        if (
+            fetched_at is not None
+            and fetched_at.date() == today
+            and fetched_at.time() >= time(15, 0)
+        ):
+            # Post-close settlement quotes (e.g. Tencent 16:14) exceed 15:00, but
+            # today's confirmed qfq daily close is already present in hist_df.
+            return IndicatorPriceSeries(closes, latest_price, today, False, False, None)
+
     note = None
     degraded = False
     if quote_obj is not None and quote_time is not None and quote_time.date() != today:
@@ -463,13 +487,356 @@ def long_history_is_usable(frame, days: int = DRAWDOWN_HISTORY_DAYS, now=None) -
     )
 
 
+def _needs_post_close_refresh(frame, now) -> bool:
+    """Return True when an intraday-fetched same-day cache should refresh after 15:00."""
+    if frame is None or not isinstance(now, datetime):
+        return False
+    current = (
+        now.replace(tzinfo=SHANGHAI_TZ)
+        if now.tzinfo is None
+        else now.astimezone(SHANGHAI_TZ)
+    )
+    if current.time() < time(15, 0) or not _is_trading_day(current):
+        return False
+    raw_fetched = getattr(frame, "attrs", {}).get("fetched_at")
+    if not raw_fetched:
+        return False
+    fetched_dt = _to_shanghai_datetime(raw_fetched)
+    if fetched_dt is None:
+        return False
+    return fetched_dt.date() == current.date() and fetched_dt.time() < time(15, 0)
+
+
+def history_cache_is_fresh(frame, days: int, now=None, *, is_long: bool = False) -> bool:
+    """Return whether cached history matches provider, is usable, and is post-close fresh."""
+    current = now or datetime.now(SHANGHAI_TZ)
+    if isinstance(current, datetime):
+        current = (
+            current.replace(tzinfo=SHANGHAI_TZ)
+            if current.tzinfo is None
+            else current.astimezone(SHANGHAI_TZ)
+        )
+    if not _frame_matches_provider(frame, MARKET_DATA_PROVIDER):
+        return False
+    usable = (
+        long_history_is_usable(frame, days, current)
+        if is_long
+        else runtime_history_is_usable(frame, days, current)
+    )
+    if not usable:
+        return False
+    return not _needs_post_close_refresh(frame, current)
+
+
 # --- 缓存 ---
+
+def _frame_matches_provider(frame, provider: str) -> bool:
+    if frame is None:
+        return False
+    frame_provider = getattr(frame, "attrs", {}).get("provider")
+    return frame_provider is None or frame_provider == provider
+
+
+def _as_shanghai_date(now) -> date:
+    if isinstance(now, datetime):
+        if now.tzinfo is None:
+            return now.replace(tzinfo=SHANGHAI_TZ).date()
+        return now.astimezone(SHANGHAI_TZ).date()
+    return now
+
+
+def _attach_history_metadata(
+    df: pd.DataFrame,
+    *,
+    asset_code: str,
+    days: int,
+    provider: str,
+    source: str,
+    price_adjust: str,
+    today: datetime,
+    window_clamped: bool = False,
+) -> pd.DataFrame:
+    df.attrs["technical_history_days"] = days
+    df.attrs["requested_history_days"] = days
+    df.attrs["fetched_at"] = today.isoformat()
+    df.attrs["source"] = source
+    df.attrs["provider"] = provider
+    df.attrs["asset_code"] = str(asset_code)
+    df.attrs["window_clamped"] = bool(window_clamped)
+    try:
+        idx_dates = pd.to_datetime(df.index, errors="coerce").dropna()
+        if not idx_dates.empty and "收盘" in df.columns:
+            closes_num = pd.to_numeric(df["收盘"], errors="coerce").dropna()
+            df.attrs["first_completed_date"] = idx_dates.min().date().isoformat()
+            df.attrs["last_completed_date"] = idx_dates.max().date().isoformat()
+            df.attrs["obs_count"] = int(len(closes_num))
+            hasher = hashlib.sha256()
+            for ts, close_val in zip(df.index, pd.to_numeric(df["收盘"], errors="coerce")):
+                if pd.notna(ts) and pd.notna(close_val):
+                    hasher.update(f"{pd.Timestamp(ts).date().isoformat()}:{float(close_val):.8f};".encode())
+            df.attrs["series_fingerprint"] = hasher.hexdigest()[:16]
+    except Exception:
+        pass
+    if source == "sina" and asset_code.startswith(ETF_PREFIXES):
+        logger.info(f"ETF({asset_code}) 使用新浪历史数据，仅能提供不复权数据。")
+        df.attrs["price_basis"] = "unadjusted_fallback"
+        df.attrs["price_basis_asof"] = today.date().isoformat()
+    else:
+        df.attrs["price_basis"] = price_adjust
+        df.attrs["price_basis_asof"] = today.date().isoformat()
+    return df
+
+
+def validate_history_for_cache_replacement(
+    fetched: Optional[pd.DataFrame],
+    *,
+    asset_code: str,
+    provider: str,
+    days: int,
+    now: datetime,
+    existing: Optional[pd.DataFrame] = None,
+) -> tuple[bool, Optional[str]]:
+    """Validate coverage and integrity before replacing a cached qfq history frame."""
+    if fetched is None or getattr(fetched, "empty", True) or "收盘" not in fetched.columns:
+        return False, "empty_or_missing_close"
+    if fetched.attrs.get("price_basis") != PRICE_ADJUSTMENT:
+        return False, "invalid_price_basis"
+    fetched_provider = fetched.attrs.get("provider")
+    if fetched_provider is not None and fetched_provider != provider:
+        return False, "provider_mismatch"
+
+    try:
+        index = pd.DatetimeIndex(pd.to_datetime(fetched.index, errors="coerce"))
+        if index.hasnans or index.has_duplicates or not index.is_monotonic_increasing:
+            return False, "invalid_date_index"
+        if index.tz is not None:
+            index = index.tz_convert(SHANGHAI_TZ)
+        current_date = _as_shanghai_date(now)
+        new_first = index.min().date()
+        new_last = index.max().date()
+        if new_last > current_date:
+            return False, "future_bar_date"
+    except (TypeError, ValueError, OverflowError):
+        return False, "invalid_date_index"
+
+    closes = pd.to_numeric(fetched["收盘"], errors="coerce")
+    if closes.isna().any():
+        return False, "nan_close"
+    close_values = closes.to_numpy(dtype=float)
+    if not all(math.isfinite(val) and val > 0 for val in close_values):
+        return False, "non_positive_close"
+
+    if not history_is_sufficient(fetched, days):
+        return False, "insufficient_bars"
+    if not history_dates_are_current(fetched, current_date):
+        return False, "stale_tail"
+
+    if (
+        existing is not None
+        and not getattr(existing, "empty", True)
+        and "收盘" in existing.columns
+        and existing.attrs.get("price_basis") == PRICE_ADJUSTMENT
+        and _frame_matches_provider(existing, provider)
+    ):
+        try:
+            old_index = pd.DatetimeIndex(pd.to_datetime(existing.index, errors="coerce"))
+            if not old_index.hasnans and len(old_index) > 0:
+                if old_index.tz is not None:
+                    old_index = old_index.tz_convert(SHANGHAI_TZ)
+                prev_first = old_index.min().date()
+                prev_last = old_index.max().date()
+                if new_last < prev_last:
+                    return False, "tail_regressed"
+
+                prev_obs = _valid_close_count(existing)
+                new_obs = len(close_values)
+                prev_req_days = int(
+                    existing.attrs.get("requested_history_days")
+                    or existing.attrs.get("technical_history_days")
+                    or 0
+                )
+                if prev_obs > 0 and days >= prev_req_days:
+                    if new_obs < int(prev_obs * 0.90):
+                        return False, "obs_count_truncated"
+                    try:
+                        prev_asof = date.fromisoformat(
+                            str(existing.attrs.get("price_basis_asof"))[:10]
+                        )
+                        roll_days = max(0, (current_date - prev_asof).days)
+                    except (TypeError, ValueError):
+                        roll_days = 0
+                    if new_first > prev_first + timedelta(days=roll_days + 30):
+                        return False, "head_truncated"
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    return True, None
+
+
+def _reconstruct_persisted_frame(meta: dict, bar_rows: list[dict]) -> Optional[pd.DataFrame]:
+    try:
+        rows = []
+        for row in bar_rows:
+            rows.append(
+                {
+                    "日期": pd.Timestamp(row["trade_date"]),
+                    "开盘": row.get("open"),
+                    "最高": row.get("high"),
+                    "最低": row.get("low"),
+                    "收盘": row.get("close"),
+                    "成交量": row.get("volume"),
+                    "成交额": row.get("amount"),
+                }
+            )
+        frame = pd.DataFrame(rows).set_index("日期").sort_index()
+        frame.attrs.update(
+            {
+                "asset_code": str(meta["asset_code"]),
+                "provider": str(meta["provider"]),
+                "source": str(meta["provider"]),
+                "price_basis": str(meta["price_basis"]),
+                "price_basis_asof": str(meta["price_basis_asof"]),
+                "technical_history_days": int(meta["requested_days"]),
+                "requested_history_days": int(meta["requested_days"]),
+                "first_completed_date": str(meta["first_date"]),
+                "last_completed_date": str(meta["last_date"]),
+                "obs_count": int(meta["obs_count"]),
+                "series_fingerprint": meta.get("series_fingerprint"),
+                "fetched_at": str(meta["fetched_at"]),
+            }
+        )
+        return frame
+    except Exception as exc:
+        logger.warning("重建本地持久化历史缓存失败: %s", exc)
+        return None
+
+
+def _load_persisted_history(
+    asset_code: str,
+    provider: str,
+    window_tier: str,
+    *,
+    refreshed_at: Optional[datetime] = None,
+) -> tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+    if not database.is_db_ready():
+        return None, None
+    loaded = database.load_price_history_cache(str(asset_code), provider, window_tier)
+    if loaded is None:
+        return None, None
+    meta, bars = loaded
+    frame = _reconstruct_persisted_frame(meta, bars)
+    if frame is None or frame.empty:
+        return None, None
+    if refreshed_at is not None:
+        fetched_dt = _to_shanghai_datetime(frame.attrs.get("fetched_at"))
+        refreshed_dt = _to_shanghai_datetime(refreshed_at)
+        if fetched_dt is None or (refreshed_dt is not None and fetched_dt < refreshed_dt):
+            return None, frame
+    return frame, frame
+
+
+def _persist_validated_history(
+    asset_code: str,
+    provider: str,
+    window_tier: str,
+    fetched: pd.DataFrame,
+    days: int,
+    now: datetime,
+    *,
+    existing: Optional[pd.DataFrame] = None,
+) -> bool:
+    if not database.is_db_ready():
+        return True
+    ok, reason = validate_history_for_cache_replacement(
+        fetched,
+        asset_code=asset_code,
+        provider=provider,
+        days=days,
+        now=now,
+        existing=existing,
+    )
+    if not ok:
+        logger.warning(
+            "跳过持久化历史缓存替换(%s, provider=%s, tier=%s): %s",
+            asset_code,
+            provider,
+            window_tier,
+            reason,
+        )
+        return False
+
+    def _opt_float(val):
+        if val is None or pd.isna(val):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+
+    bar_rows: list[tuple] = []
+    index = pd.DatetimeIndex(pd.to_datetime(fetched.index))
+    if index.tz is not None:
+        index = index.tz_convert(SHANGHAI_TZ)
+    for ts, (_, row) in zip(index, fetched.iterrows()):
+        close_num = _opt_float(row.get("收盘"))
+        if close_num is None or close_num <= 0:
+            return False
+        bar_rows.append(
+            (
+                str(asset_code),
+                provider,
+                window_tier,
+                ts.date().isoformat(),
+                _opt_float(row.get("开盘")),
+                _opt_float(row.get("最高")),
+                _opt_float(row.get("最低")),
+                close_num,
+                _opt_float(row.get("成交量")),
+                _opt_float(row.get("成交额")),
+            )
+        )
+    if not bar_rows:
+        return False
+    first_date = bar_rows[0][3]
+    last_date = bar_rows[-1][3]
+    meta_row = (
+        str(asset_code),
+        provider,
+        window_tier,
+        str(fetched.attrs.get("price_basis") or PRICE_ADJUSTMENT),
+        str(fetched.attrs.get("price_basis_asof") or _as_shanghai_date(now).isoformat()),
+        int(days),
+        first_date,
+        last_date,
+        len(bar_rows),
+        fetched.attrs.get("series_fingerprint"),
+        str(fetched.attrs.get("fetched_at") or now.isoformat()),
+    )
+    try:
+        database.replace_price_history_cache(
+            str(asset_code), provider, window_tier, meta_row, bar_rows
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "原子写入历史行情缓存失败(%s, provider=%s, tier=%s): %s",
+            asset_code,
+            provider,
+            window_tier,
+            exc,
+        )
+        return False
+
 
 def ensure_daily_history_cache(context: ContextTypes.DEFAULT_TYPE, now: datetime) -> Dict[str, pd.DataFrame]:
     bot_data = context.bot_data
     today_str = now.strftime('%Y-%m-%d')
-    if bot_data.get(KEY_CACHE_DATE) != today_str:
-        logger.info(f"日期变更或首次运行，清空并重建 {today_str} 的历史数据缓存。")
+    cached_provider = bot_data.get(KEY_CACHE_PROVIDER)
+    provider_changed = cached_provider is not None and cached_provider != MARKET_DATA_PROVIDER
+    if bot_data.get(KEY_CACHE_DATE) != today_str or provider_changed:
+        reason = "数据源切换" if provider_changed else "日期变更或首次运行"
+        logger.info(f"{reason}，清空并重建 {today_str} ({MARKET_DATA_PROVIDER}) 的历史数据缓存。")
         bot_data[KEY_HIST_CACHE] = {}
         bot_data[KEY_HIST_FAILURE_CACHE] = {}
         bot_data[KEY_LONG_HIST_CACHE] = {}
@@ -477,7 +844,9 @@ def ensure_daily_history_cache(context: ContextTypes.DEFAULT_TYPE, now: datetime
         bot_data[KEY_BROAD_MARKET_CACHE] = {}
         bot_data[KEY_BROAD_MARKET_FAILURE_AT] = {}
         bot_data[KEY_CACHE_DATE] = today_str
+        bot_data[KEY_CACHE_PROVIDER] = MARKET_DATA_PROVIDER
     else:
+        bot_data.setdefault(KEY_CACHE_PROVIDER, MARKET_DATA_PROVIDER)
         bot_data.setdefault(KEY_LONG_HIST_CACHE, {})
         bot_data.setdefault(KEY_LONG_HIST_FAILURE_CACHE, {})
     return bot_data.get(KEY_HIST_CACHE, {})
@@ -554,6 +923,16 @@ async def get_asset_name_with_cache(asset_code: str, context: ContextTypes.DEFAU
         return name_cache[asset_code]
 
     logger.info(f"缓存未命中，尝试获取资产名称: {asset_code}")
+    if MARKET_DATA_PROVIDER == "hithink":
+        name = await hithink_provider.fetch_ticker_name(asset_code)
+        bot = getattr(context, "bot", None)
+        if bot is not None:
+            await hithink_provider.notify_hithink_daily_limit(bot)
+        if not name:
+            name = f"资产_{asset_code}"
+        name_cache[asset_code] = name
+        return name
+
     await asyncio.sleep(REQUEST_INTERVAL_SECONDS)
 
     async def fetch_name():
@@ -626,6 +1005,27 @@ async def get_history_data(
         raise ValueError("price_adjust must be 'qfq' or 'hfq'")
     try:
         today = datetime.now(SHANGHAI_TZ)
+        if MARKET_DATA_PROVIDER == "hithink":
+            df, was_clamped = await hithink_provider.fetch_history_dataframe(
+                asset_code, days, price_adjust=price_adjust, now=today
+            )
+            if df is None or df.empty or "日期" not in df.columns:
+                return None
+            df = normalize_hist_df(df)
+            if df is None or df.empty or "日期" not in df.columns:
+                return None
+            df = df.set_index("日期").sort_index()
+            return _attach_history_metadata(
+                df,
+                asset_code=asset_code,
+                days=days,
+                provider="hithink",
+                source="hithink",
+                price_adjust=price_adjust,
+                today=today,
+                window_clamped=was_clamped,
+            )
+
         start_date = (today - timedelta(days=days)).strftime('%Y%m%d')
         end_date = today.strftime('%Y%m%d')
         adjust = price_adjust
@@ -745,32 +1145,15 @@ async def get_history_data(
         if df is None or df.empty or "日期" not in df.columns:
             return None
         df = df.set_index("日期")
-        df.attrs["technical_history_days"] = days
-        df.attrs["fetched_at"] = today.isoformat()
-        df.attrs["source"] = source
-        df.attrs["asset_code"] = str(asset_code)
-        try:
-            idx_dates = pd.to_datetime(df.index, errors="coerce").dropna()
-            if not idx_dates.empty and "收盘" in df.columns:
-                closes_num = pd.to_numeric(df["收盘"], errors="coerce").dropna()
-                df.attrs["first_completed_date"] = idx_dates.min().date().isoformat()
-                df.attrs["last_completed_date"] = idx_dates.max().date().isoformat()
-                df.attrs["obs_count"] = int(len(closes_num))
-                hasher = hashlib.sha256()
-                for ts, close_val in zip(df.index, pd.to_numeric(df["收盘"], errors="coerce")):
-                    if pd.notna(ts) and pd.notna(close_val):
-                        hasher.update(f"{pd.Timestamp(ts).date().isoformat()}:{float(close_val):.8f};".encode())
-                df.attrs["series_fingerprint"] = hasher.hexdigest()[:16]
-        except Exception:
-            pass
-        if source == "sina" and asset_code.startswith(ETF_PREFIXES):
-            logger.info(f"ETF({asset_code}) 使用新浪历史数据，仅能提供不复权数据。")
-            df.attrs["price_basis"] = "unadjusted_fallback"
-            df.attrs["price_basis_asof"] = today.date().isoformat()
-        else:
-            df.attrs["price_basis"] = price_adjust
-            df.attrs["price_basis_asof"] = today.date().isoformat()
-        return df
+        return _attach_history_metadata(
+            df,
+            asset_code=asset_code,
+            days=days,
+            provider="akshare",
+            source=source,
+            price_adjust=price_adjust,
+            today=today,
+        )
     except Exception as exc:
         if ENABLE_AKSHARE_PROXY_PATCH:
             logger.error(
@@ -791,36 +1174,100 @@ async def get_history_data_cached(
 ) -> Union[pd.DataFrame, None]:
     """Share one daily history attempt across jobs and commands."""
     current = now or datetime.now(SHANGHAI_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=SHANGHAI_TZ)
+    else:
+        current = current.astimezone(SHANGHAI_TZ)
+    provider = MARKET_DATA_PROVIDER
     locks = context.bot_data.setdefault("hist_data_locks", {})
     lock = locks.setdefault(asset_code, asyncio.Lock())
     async with lock:
         # Re-check after waiting: another caller may have populated the cache.
         cache = ensure_daily_history_cache(context, current)
         cached = cache.get(asset_code)
-        if runtime_history_is_usable(cached, days, current):
+        if not _frame_matches_provider(cached, provider):
+            cached = None
+        if history_cache_is_fresh(cached, days, current):
             return cached
+
+        refreshed_at = context.bot_data.get(KEY_CACHE_REFRESHED_AT)
+        persisted_hit, persisted_existing = _load_persisted_history(
+            asset_code, provider, "short", refreshed_at=refreshed_at
+        )
+        if persisted_hit is None and persisted_existing is None:
+            long_hit, long_existing = _load_persisted_history(
+                asset_code, provider, "long", refreshed_at=refreshed_at
+            )
+            if long_hit is not None and runtime_history_is_usable(long_hit, days, current):
+                persisted_hit = long_hit
+            if persisted_existing is None:
+                persisted_existing = long_existing
+
+        if persisted_hit is not None and history_cache_is_fresh(persisted_hit, days, current):
+            cache[asset_code] = persisted_hit
+            context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
+            return persisted_hit
+
+        fallback_cached = (
+            cached
+            if runtime_history_is_usable(cached, days, current)
+            else persisted_hit
+            if runtime_history_is_usable(persisted_hit, days, current)
+            else cached
+        )
+
         if history_failure_is_fresh(context, asset_code, current):
-            return cached
+            return fallback_cached
 
         fetched = await get_history_data(asset_code, days)
         bot = getattr(context, "bot", None)
         if bot is not None:
-            await notify_proxy_health(bot)
+            if provider == "hithink":
+                await hithink_provider.notify_hithink_daily_limit(bot)
+            else:
+                await notify_proxy_health(bot)
         # Re-read the active cache dict in case /refresh or midnight rollover
         # replaced it while the provider call was awaiting.
         cache = ensure_daily_history_cache(context, current)
         failures = context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {})
+        existing_valid = persisted_existing if persisted_existing is not None else (
+            fallback_cached if runtime_history_is_usable(fallback_cached, days, current) else None
+        )
         if fetched is None or fetched.empty:
             failures[asset_code] = current
-            return cached
+            return fallback_cached
 
-        cache[asset_code] = fetched
         if runtime_history_is_usable(fetched, days, current):
+            valid_for_replace, reason = validate_history_for_cache_replacement(
+                fetched,
+                asset_code=asset_code,
+                provider=provider,
+                days=days,
+                now=current,
+                existing=existing_valid,
+            )
+            if not valid_for_replace:
+                logger.warning(
+                    "历史行情未通过覆盖完整性校验(%s, provider=%s, reason=%s)，保留原缓存。",
+                    asset_code,
+                    provider,
+                    reason,
+                )
+                failures[asset_code] = current
+                return fallback_cached
+            _persist_validated_history(
+                asset_code, provider, "short", fetched, days, current, existing=persisted_existing
+            )
+            cache[asset_code] = fetched
             failures.pop(asset_code, None)
-        else:
-            # Retain degraded history for display, but keep technical scoring off
-            # and avoid another paid attempt until the cooldown expires.
-            failures[asset_code] = current
+            return fetched
+
+        # Retain degraded history for display only when no usable same-provider
+        # frame is already cached, and avoid another attempt until cooldown expires.
+        failures[asset_code] = current
+        if fallback_cached is not None and runtime_history_is_usable(fallback_cached, days, current):
+            return fallback_cached
+        cache[asset_code] = fetched
         return fetched
 
 
@@ -836,6 +1283,7 @@ async def get_long_history_data_cached(
         current = current.replace(tzinfo=SHANGHAI_TZ)
     else:
         current = current.astimezone(SHANGHAI_TZ)
+    provider = MARKET_DATA_PROVIDER
 
     locks = context.bot_data.setdefault("long_hist_data_locks", {})
     lock = locks.setdefault(asset_code, asyncio.Lock())
@@ -843,20 +1291,56 @@ async def get_long_history_data_cached(
         ensure_daily_history_cache(context, current)
         long_cache = context.bot_data.setdefault(KEY_LONG_HIST_CACHE, {})
         cached = long_cache.get(asset_code)
-        if long_history_is_usable(cached, days, current):
+        if not _frame_matches_provider(cached, provider):
+            cached = None
+        if history_cache_is_fresh(cached, days, current, is_long=True):
             return cached
+
+        refreshed_at = context.bot_data.get(KEY_CACHE_REFRESHED_AT)
+        persisted_hit, persisted_existing = _load_persisted_history(
+            asset_code, provider, "long", refreshed_at=refreshed_at
+        )
+        if persisted_hit is not None and history_cache_is_fresh(
+            persisted_hit, days, current, is_long=True
+        ):
+            long_cache[asset_code] = persisted_hit
+            context.bot_data.setdefault(KEY_LONG_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
+            short_cache = context.bot_data.setdefault(KEY_HIST_CACHE, {})
+            if not history_cache_is_fresh(short_cache.get(asset_code), TECHNICAL_HISTORY_DAYS, current):
+                if runtime_history_is_usable(persisted_hit, TECHNICAL_HISTORY_DAYS, current):
+                    short_cache[asset_code] = persisted_hit
+                    context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
+            return persisted_hit
+
+        fallback_cached = (
+            cached
+            if long_history_is_usable(cached, days, current)
+            else persisted_hit
+            if long_history_is_usable(persisted_hit, days, current)
+            else cached
+        )
+
         if long_history_failure_is_fresh(context, asset_code, current):
-            return cached
+            return fallback_cached
 
         fetched = await get_history_data(asset_code, days, price_adjust=PRICE_ADJUSTMENT)
         bot = getattr(context, "bot", None)
         if bot is not None:
-            await notify_proxy_health(bot)
+            if provider == "hithink":
+                await hithink_provider.notify_hithink_daily_limit(bot)
+            else:
+                await notify_proxy_health(bot)
 
         # Bounded single extension if valid qfq returned fewer than 1008 bars and
         # earliest returned bar sits near the requested window start (asset older than window).
+        is_hithink_etf = provider == "hithink" and asset_code.startswith(ETF_PREFIXES)
+        already_at_vendor_cap = is_hithink_etf and (
+            bool(fetched is not None and fetched.attrs.get("window_clamped"))
+            or days >= HITHINK_ETF_MAX_SAFE_DAYS
+        )
         if (
-            fetched is not None
+            not already_at_vendor_cap
+            and fetched is not None
             and not fetched.empty
             and long_history_is_usable(fetched, days, current)
             and _valid_close_count(fetched) < 1008
@@ -864,7 +1348,8 @@ async def get_long_history_data_cached(
             try:
                 earliest_d = pd.to_datetime(fetched.index, errors="coerce").min().date()
                 requested_start_d = (current - timedelta(days=days)).date()
-                extended_days = min(days + 365, 2600)
+                cap_days = HITHINK_ETF_MAX_SAFE_DAYS if is_hithink_etf else 2600
+                extended_days = min(days + 365, cap_days)
                 if extended_days > days and (earliest_d - requested_start_d).days <= 30:
                     extended = await get_history_data(
                         asset_code, extended_days, price_adjust=PRICE_ADJUSTMENT
@@ -882,6 +1367,9 @@ async def get_long_history_data_cached(
         ensure_daily_history_cache(context, current)
         long_cache = context.bot_data.setdefault(KEY_LONG_HIST_CACHE, {})
         long_failures = context.bot_data.setdefault(KEY_LONG_HIST_FAILURE_CACHE, {})
+        existing_valid = persisted_existing if persisted_existing is not None else (
+            fallback_cached if long_history_is_usable(fallback_cached, days, current) else None
+        )
 
         if fetched is None or fetched.empty or not long_history_is_usable(fetched, days, current):
             long_failures[asset_code] = current
@@ -890,15 +1378,36 @@ async def get_long_history_data_cached(
                     "长历史数据未通过 qfq/新鲜度校验(%s)，已记录冷却且不覆盖短历史缓存。",
                     asset_code,
                 )
-            return cached
+            return fallback_cached
 
+        valid_for_replace, reason = validate_history_for_cache_replacement(
+            fetched,
+            asset_code=asset_code,
+            provider=provider,
+            days=days,
+            now=current,
+            existing=existing_valid,
+        )
+        if not valid_for_replace:
+            long_failures[asset_code] = current
+            logger.warning(
+                "长历史数据未通过覆盖完整性校验(%s, provider=%s, reason=%s)，保留原缓存。",
+                asset_code,
+                provider,
+                reason,
+            )
+            return fallback_cached
+
+        _persist_validated_history(
+            asset_code, provider, "long", fetched, days, current, existing=persisted_existing
+        )
         long_cache[asset_code] = fetched
         long_failures.pop(asset_code, None)
 
         # Reuse valid long qfq frame for normal V2 short-history path only when
-        # short cache does not already hold a usable frame.
+        # short cache does not already hold a fresh same-provider frame.
         short_cache = context.bot_data.setdefault(KEY_HIST_CACHE, {})
-        if not runtime_history_is_usable(short_cache.get(asset_code), TECHNICAL_HISTORY_DAYS, current):
+        if not history_cache_is_fresh(short_cache.get(asset_code), TECHNICAL_HISTORY_DAYS, current):
             if runtime_history_is_usable(fetched, TECHNICAL_HISTORY_DAYS, current):
                 short_cache[asset_code] = fetched
                 context.bot_data.setdefault(KEY_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
@@ -909,10 +1418,34 @@ async def get_long_history_data_cached(
 # --- 实时价格获取 ---
 
 async def _fetch_single_realtime_quote(code: str) -> Optional[RealtimeQuote]:
-    """通过新浪分时接口获取最新报价及其观测时间。"""
+    """优先通过腾讯 qt.gtimg.cn 获取最新报价及其真实交易所时间戳。"""
     sina_symbol = get_sina_symbol(code)
 
     async def fetch_quote():
+        try:
+            payload = await _call_akshare(
+                fetch_tencent_realtime_quote_sync, code, use_proxy=False
+            )
+            if isinstance(payload, str):
+                parsed = parse_tencent_realtime_quote(payload, code)
+                if parsed is not None:
+                    return RealtimeQuote(
+                        price=parsed["price"],
+                        timestamp=parsed["timestamp"],
+                        prev_close=parsed.get("prev_close"),
+                        volume=parsed.get("volume"),
+                        turnover=parsed.get("turnover"),
+                        source="tencent",
+                    )
+        except asyncio.TimeoutError:
+            logger.warning("获取 %s 腾讯实时价格超时", code)
+        except Exception as exc:
+            logger.warning("获取 %s 腾讯实时价格失败: %s", code, exc)
+
+        if MARKET_DATA_PROVIDER == "hithink":
+            # In hithink mode never fall back to Sina (HTTP 403 on overseas VPS).
+            return None
+
         try:
             df = await _call_akshare(ak.stock_zh_a_hist_min_sina, symbol=sina_symbol, period='1')
             if df is not None and not df.empty:
@@ -926,7 +1459,11 @@ async def _fetch_single_realtime_quote(code: str) -> Optional[RealtimeQuote]:
                 price = float(row[close_column])
                 if not math.isfinite(price) or price <= 0:
                     return None
-                return RealtimeQuote(price, _extract_realtime_timestamp(df, row))
+                return RealtimeQuote(
+                    price,
+                    _extract_realtime_timestamp(df, row),
+                    source="sina",
+                )
         except asyncio.TimeoutError:
             logger.warning(f"获取 {code} 实时价格超时")
         except Exception as e:

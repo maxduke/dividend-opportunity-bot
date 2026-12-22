@@ -29,6 +29,7 @@ LOW_BALANCE = "LOW_BALANCE"
 # Useful shorthand for callers while retaining the explicit state name.
 NO_BALANCE = NO_BALANCE_OR_INVALID
 
+MARKET_DATA_PROVIDER = config.MARKET_DATA_PROVIDER
 ENABLE_AKSHARE_PROXY_PATCH = config.ENABLE_AKSHARE_PROXY_PATCH
 AKSHARE_PROXY_AUTH_IP = config.AKSHARE_PROXY_AUTH_IP
 AKSHARE_PROXY_AUTH_TOKEN = config.AKSHARE_PROXY_AUTH_TOKEN
@@ -153,6 +154,13 @@ def _check_proxy_balance(
 
     global _cached_status, _cache_identity, _patch_active
     with _lock:
+        if MARKET_DATA_PROVIDER == "hithink":
+            status = _status(DISABLED, checked_at, reason="hithink_provider")
+            _cached_status = status
+            _cache_identity = ("hithink", "", "", cache_minutes)
+            _patch_active = False
+            return status
+
         if not enabled:
             status = _status(DISABLED, checked_at)
             _cached_status = status
@@ -288,6 +296,9 @@ def _low_balance_message(status: ProxyBalanceStatus) -> str:
 
 async def notify_proxy_health(bot, startup: bool = False) -> bool:
     """Notify the administrator once per meaningful health transition."""
+
+    if MARKET_DATA_PROVIDER == "hithink":
+        return False
 
     async with _get_notification_lock():
         status = get_cached_proxy_balance_status()

@@ -78,6 +78,8 @@ def test_legacy_database_migration_is_non_destructive(monkeypatch, tmp_path):
         "macro_yield_snapshots",
         "opportunity_snapshots",
         "etf_holdings_cache",
+        "price_history_meta",
+        "price_history_bars",
     } <= tables
 
     rule_columns = {
@@ -300,3 +302,41 @@ def test_whitelist_writes_are_critical(monkeypatch):
     database.remove_from_whitelist(1)
 
     assert [call["swallow_errors"] for call in calls] == [False, False]
+
+
+def test_price_history_cache_is_provider_isolated_and_atomic_on_failure(monkeypatch, tmp_path):
+    from src import database
+
+    _close_database(database)
+    monkeypatch.setattr(database, "DB_FILE", str(tmp_path / "hist.db"))
+    database.db_init()
+
+    meta_ak = ("510300", "akshare", "short", "qfq", "2026-12-22", 550, "2026-12-21", "2026-12-22", 2, "fp1", "2026-12-22T16:00:00+08:00")
+    bars_ak = [
+        ("510300", "akshare", "short", "2026-12-21", 4.0, 4.1, 3.9, 4.05, 100.0, 400.0),
+        ("510300", "akshare", "short", "2026-12-22", 4.05, 4.12, 4.0, 4.1, 120.0, 490.0),
+    ]
+    database.replace_price_history_cache("510300", "akshare", "short", meta_ak, bars_ak)
+
+    meta_ht = ("510300", "hithink", "short", "qfq", "2026-12-22", 550, "2026-12-21", "2026-12-22", 2, "fp2", "2026-12-22T16:00:00+08:00")
+    bars_ht = [
+        ("510300", "hithink", "short", "2026-12-21", 4.01, 4.11, 3.91, 4.06, 101.0, 401.0),
+        ("510300", "hithink", "short", "2026-12-22", 4.06, 4.13, 4.01, 4.11, 121.0, 491.0),
+    ]
+    database.replace_price_history_cache("510300", "hithink", "short", meta_ht, bars_ht)
+
+    ak_loaded = database.load_price_history_cache("510300", "akshare", "short")
+    ht_loaded = database.load_price_history_cache("510300", "hithink", "short")
+    assert ak_loaded[0]["series_fingerprint"] == "fp1"
+    assert ht_loaded[0]["series_fingerprint"] == "fp2"
+
+    # Trigger IntegrityError via duplicate trade_date; old hithink rows must remain intact!
+    bad_bars = [bars_ht[0], bars_ht[0]]
+    bad_meta = ("510300", "hithink", "short", "qfq", "2026-12-22", 550, "2026-12-21", "2026-12-21", 2, "bad", "2026-12-22T17:00:00+08:00")
+    with pytest.raises(sqlite3.IntegrityError):
+        database.replace_price_history_cache("510300", "hithink", "short", bad_meta, bad_bars)
+
+    after_fail = database.load_price_history_cache("510300", "hithink", "short")
+    assert after_fail[0]["series_fingerprint"] == "fp2"
+    assert len(after_fail[1]) == 2
+    _close_database(database)

@@ -25,6 +25,8 @@ import pytest
         ("OPPORTUNITY_ACTIVE_MODEL", "unknown_model"),
         ("OPPORTUNITY_ACTIVE_MODEL", "v2_dd_0_25_v1"),
         ("OPPORTUNITY_ACTIVE_MODEL", "v2_dd_15_10_v1"),
+        ("MARKET_DATA_PROVIDER", "unknown_provider"),
+        ("MARKET_DATA_PROVIDER", "hithink"),
     ],
 )
 def test_invalid_config_is_reported_without_traceback(name, value):
@@ -111,6 +113,31 @@ def test_drawdown_diagnostics_and_shadow_together_pass_validation():
     assert result.returncode == 0, result.stderr
 
 
+def test_hithink_config_passes_with_key_file_and_skips_proxy_token_check(tmp_path):
+    key_file = tmp_path / "fuyao.key"
+    key_file.write_text("dummy-test-key\n", encoding="utf-8")
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "TELEGRAM_TOKEN": "test-token",
+            "ADMIN_USER_ID": "12345",
+            "MARKET_DATA_PROVIDER": "hithink",
+            "HITHINK_API_KEY": "",
+            "HITHINK_API_KEY_FILE": str(key_file),
+            "ENABLE_AKSHARE_PROXY_PATCH": "true",
+            "AKSHARE_PROXY_AUTH_TOKEN": "",
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from src.config import validate_config; validate_config()"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_active_candidate_model_passes_validation_with_diagnostics():
     environment = os.environ.copy()
     environment.update(
@@ -181,6 +208,31 @@ def test_drawdown_diagnostics_and_shadow_together_pass_validation():
             "ENABLE_DRAWDOWN_DIAGNOSTICS": "true",
             "ENABLE_DRAWDOWN_SHADOW": "true",
             "DRAWDOWN_HISTORY_DAYS": "1800",
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from src.config import validate_config; validate_config()"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_hithink_config_passes_with_key_file_and_skips_proxy_token_check(tmp_path):
+    key_file = tmp_path / "fuyao.key"
+    key_file.write_text("dummy-test-key\n", encoding="utf-8")
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "TELEGRAM_TOKEN": "test-token",
+            "ADMIN_USER_ID": "12345",
+            "MARKET_DATA_PROVIDER": "hithink",
+            "HITHINK_API_KEY": "",
+            "HITHINK_API_KEY_FILE": str(key_file),
+            "ENABLE_AKSHARE_PROXY_PATCH": "true",
+            "AKSHARE_PROXY_AUTH_TOKEN": "",
         }
     )
     result = subprocess.run(

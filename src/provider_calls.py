@@ -14,16 +14,21 @@ class ProviderCallError(RuntimeError):
     pass
 
 
-def _worker_env(proxy_active: bool) -> dict[str, str]:
+def _worker_env(proxy_active: bool, *, hithink_active: bool = False) -> dict[str, str]:
     """Pass only the environment the worker needs; never expose Telegram token."""
     env = os.environ.copy()
     env.pop('TELEGRAM_TOKEN', None)
     if not proxy_active:
         env.pop('AKSHARE_PROXY_AUTH_TOKEN', None)
+    if not hithink_active:
+        env.pop('HITHINK_API_KEY', None)
+        env.pop('HITHINK_API_KEY_FILE', None)
     return env
 
 
-async def run_provider_call(function, *args, timeout, proxy_active=False, **kwargs):
+async def run_provider_call(
+    function, *args, timeout, proxy_active=False, hithink_active=False, **kwargs
+):
     loop = asyncio.get_running_loop()
     slots = _slots.setdefault(loop, asyncio.Semaphore(4))
     payload = pickle.dumps((function.__module__, function.__qualname__, args, kwargs, proxy_active))
@@ -33,7 +38,7 @@ async def run_provider_call(function, *args, timeout, proxy_active=False, **kwar
             startup = asyncio.create_task(asyncio.create_subprocess_exec(
                 sys.executable, '-m', 'src.provider_worker',
                 cwd=str(Path(__file__).resolve().parent.parent),
-                env=_worker_env(proxy_active),
+                env=_worker_env(proxy_active, hithink_active=hithink_active),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             ))

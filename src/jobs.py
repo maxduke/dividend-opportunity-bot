@@ -41,6 +41,7 @@ from .data_fetcher import (
     ensure_daily_history_cache,
     get_history_data_cached,
     get_long_history_data_cached,
+    history_cache_is_fresh,
     history_failure_is_fresh,
     long_history_failure_is_fresh,
     long_history_is_usable,
@@ -125,7 +126,7 @@ async def _load_opportunity_history(context, codes, now):
         long_cache = context.bot_data.setdefault("long_hist_data_cache", {})
         long_missing = [
             code for code in codes
-            if not long_history_is_usable(long_cache.get(code), DRAWDOWN_HISTORY_DAYS, now)
+            if not history_cache_is_fresh(long_cache.get(code), DRAWDOWN_HISTORY_DAYS, now, is_long=True)
             and not long_history_failure_is_fresh(context, code, now)
         ]
         for index, code in enumerate(long_missing):
@@ -136,7 +137,7 @@ async def _load_opportunity_history(context, codes, now):
 
     missing = [
         code for code in codes
-        if not runtime_history_is_usable(cache.get(code), TECHNICAL_HISTORY_DAYS, now)
+        if not history_cache_is_fresh(cache.get(code), TECHNICAL_HISTORY_DAYS, now)
         and not history_failure_is_fresh(context, code, now)
     ]
     for index, code in enumerate(missing):
