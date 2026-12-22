@@ -340,3 +340,40 @@ def test_price_history_cache_is_provider_isolated_and_atomic_on_failure(monkeypa
     assert after_fail[0]["series_fingerprint"] == "fp2"
     assert len(after_fail[1]) == 2
     _close_database(database)
+
+
+def test_snapshot_schema_migration_adds_diagnostic_columns(monkeypatch, tmp_path):
+    from src import database
+
+    _close_database(database)
+    db_file = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute(
+        """CREATE TABLE opportunity_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rule_id INTEGER NOT NULL,
+            snapshot_at TEXT NOT NULL
+        )"""
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(database, "DB_FILE", str(db_file))
+    database.db_init()
+    cols = {
+        row[1]
+        for row in database.db_execute("PRAGMA table_info(opportunity_snapshots)", fetchall=True)
+    }
+    for expected in (
+        "low_52w",
+        "position_52w",
+        "ma60",
+        "dy_history_mean",
+        "dy_history_min",
+        "dy_history_max",
+        "spread_history_mean",
+        "spread_history_min",
+        "spread_history_max",
+    ):
+        assert expected in cols
+    _close_database(database)

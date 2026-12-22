@@ -1,6 +1,8 @@
 """Rule cards and snapshot navigation for Telegram; callbacks are owner-scoped."""
 
+import asyncio
 import html
+import io
 import json
 import logging
 import math
@@ -11,19 +13,34 @@ from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
+from .chart_renderer import (
+    build_chart_series_for_snapshot,
+    degraded_score_labels,
+    price_display_info,
+    render_opportunity_chart,
+)
 from .config import (
     CROWDING_LEVEL_LABELS,
     DATA_QUALITY_LABELS,
+    DRAWDOWN_HISTORY_DAYS,
     HIGH_RISK_WARNING_LABELS,
+    KEY_HIST_CACHE,
     OPPORTUNITY_LEVEL_LABELS,
     SCORING_MODE_LABELS,
+    TECHNICAL_HISTORY_DAYS,
+)
+from .data_fetcher import (
+    get_history_data_cached,
+    get_long_history_data_cached,
+    long_history_is_usable,
+    runtime_history_is_usable,
 )
 from .database import db_execute, delete_opportunity_rule, is_whitelisted, rule_is_current
 from .user_tasks import task_manager
 from .opportunity import (
     OpportunitySnapshot, evaluate_opportunity, format_opportunity_chunks,
     record_rule_evaluation, save_opportunity_snapshot, snapshot_dca_action,
-    snapshot_risk_warning,
+    snapshot_one_line_summary, snapshot_risk_warning,
 )
 from .presets import resolve_pricing_asset_code
 
@@ -106,6 +123,19 @@ def summary(snapshot):
     )
     risk = snapshot_risk_warning(snapshot)
     risk_line = f'{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n' if risk in HIGH_RISK_WARNING_LABELS else ''
+    pos_parts = []
+    price_label, display_price, _ = price_display_info(snapshot)
+    if display_price is not None:
+        if snapshot.technical_price_basis == 'qfq_history_close':
+            pos_parts.append(f'{price_label} {display_price:.3f}（{snapshot.technical_price_date or "暂无"}）')
+        else:
+            pos_parts.append(f'{price_label} {display_price:.3f}')
+    if snapshot.ma200 is not None:
+        dev_str = f' ({snapshot.ma200_deviation * 100:+.1f}%)' if snapshot.ma200_deviation is not None else ''
+        pos_parts.append(f'MA200 {snapshot.ma200:.3f}{dev_str}')
+    if snapshot.position_52w is not None:
+        pos_parts.append(f'52周位置 {snapshot.position_52w * 100:.0f}%')
+    position_line = (' · '.join(pos_parts) + '\n') if pos_parts else ''
     text = (
         f'<b>{html.escape(snapshot.asset_name[:120])} ({snapshot.asset_code})</b>\n'
         f'{proxy_line}'
@@ -114,6 +144,7 @@ def summary(snapshot):
         f'参考定投：{html.escape(snapshot_dca_action(snapshot))}\n'
         f'{risk_line}'
         f'{delta_line}'
+        f'{position_line}'
         f'{score_breakdown_line}'
         f'{crowding_line}'
         f'模式：{label(SCORING_MODE_LABELS, snapshot.scoring_mode)}\n'
@@ -157,7 +188,10 @@ async def _run_query(message, context, user_id, rules, work):
                 continue
             snapshot_id = save_opportunity_snapshot(snapshot, critical=True)
             record_rule_evaluation(rule['id'], snapshot)
-            markup = InlineKeyboardMarkup([[button('完整明细', user_id, 'details', snapshot_id)]])
+            markup = InlineKeyboardMarkup([[
+                button('完整明细', user_id, 'details', snapshot_id),
+                button('查看图表', user_id, 'chart', snapshot_id),
+            ]])
             await message.reply_html(summary(snapshot), reply_markup=markup)
             succeeded += 1
         except Exception:
@@ -197,10 +231,166 @@ def delete_confirmation(user_id, rule):
 
 async def _edit(query, text, markup=None):
     try:
-        await query.edit_message_text(text, parse_mode='HTML', reply_markup=markup)
+        if getattr(query.message, 'photo', None):
+            await query.edit_message_caption(caption=text, parse_mode='HTML', reply_markup=markup)
+        else:
+            await query.edit_message_text(text, parse_mode='HTML', reply_markup=markup)
     except BadRequest as exc:
-        if 'message is not modified' not in str(exc).lower():
-            raise
+        lowered = str(exc).lower()
+        if 'message is not modified' in lowered:
+            return
+        if 'no text in the message' in lowered:
+            await query.message.reply_text(text, reply_markup=markup)
+            return
+        raise
+
+
+def load_saved_snapshot(snapshot_id: int, user_id: int):
+    """Load and reconstruct an exact persisted snapshot owned by ``user_id``."""
+    saved = db_execute(
+        '''SELECT s.*, r.asset_code, r.asset_name,
+        r.pricing_asset_code AS rule_pricing_asset_code,
+        r.benchmark_code, r.benchmark_name
+        FROM opportunity_snapshots s JOIN opportunity_rules r ON r.id = s.rule_id
+        WHERE s.id = ? AND r.user_id = ?''',
+        (snapshot_id, user_id), fetchone=True, swallow_errors=False,
+    )
+    if saved is None:
+        return None
+    data = dict(saved)
+    data['asset_name'] = data['asset_name'] or data['asset_code']
+    data['benchmark_name'] = data['benchmark_name'] or data['benchmark_code']
+    if not data.get('pricing_asset_code'):
+        data['pricing_asset_code'] = data.get('rule_pricing_asset_code')
+    data['crowding_score'] = round(
+        max(
+            0.0,
+            float(data.get('total_score') or 0)
+            - float(data.get('valuation_score') or 0)
+            - float(data.get('long_term_score') or 0)
+            - float(data.get('tactical_score') or 0),
+        ),
+        2,
+    )
+    data['data_notes'] = json.loads(data['data_notes'] or '[]')
+    if data.get('active_model_available') is not None:
+        data['active_model_available'] = bool(data['active_model_available'])
+    return OpportunitySnapshot(**{f.name: data[f.name] for f in fields(OpportunitySnapshot) if f.name in data})
+
+
+async def _load_chart_history(context, pricing_code: str, now: datetime):
+    """Load 3-5y qfq history on-demand via the shared daily cache, falling back to short history."""
+    long_df = await get_long_history_data_cached(context, pricing_code, DRAWDOWN_HISTORY_DAYS, now)
+    if long_df is not None and not long_df.empty and long_df.attrs.get('price_basis') == 'qfq':
+        return long_df
+    short_df = await get_history_data_cached(context, pricing_code, TECHNICAL_HISTORY_DAYS, now)
+    if short_df is not None and not short_df.empty and short_df.attrs.get('price_basis') == 'qfq':
+        return short_df
+    return None
+
+
+def _chart_caption(snapshot: OpportunitySnapshot, trend_channel) -> str:
+    level_label = OPPORTUNITY_LEVEL_LABELS.get(snapshot.level, snapshot.level or '暂无')
+    badge_tag, degraded_notice = degraded_score_labels(snapshot)
+    tag_suffix = f'（{html.escape(badge_tag)}）' if badge_tag else ''
+    lines = [
+        f'<b>{html.escape(str(snapshot.asset_name or snapshot.asset_code)[:80])} ({html.escape(snapshot.asset_code)})</b>'
+        f' · <b>{snapshot.total_score:.0f}/100</b>（{html.escape(level_label)}）{tag_suffix}',
+    ]
+    if degraded_notice:
+        lines.append(f'⚠️ {html.escape(degraded_notice)}')
+    lines.append(html.escape(snapshot_one_line_summary(snapshot)))
+    if trend_channel is not None:
+        lines.append(
+            f'对数趋势通道：Z={trend_channel.current_z:+.2f}σ（年化 {trend_channel.annualized_growth * 100:+.1f}%，仅作诊断参考）'
+        )
+    return '\n'.join(lines)
+
+
+async def run_chart_for_snapshot(message, context, user_id: int, snapshot: OpportunitySnapshot):
+    """Render and send a chart for an already-persisted snapshot without altering rule state."""
+    await task_manager(context).submit(
+        user_id, message, '生成诊断图表',
+        lambda work: _render_and_send_snapshot_chart(message, context, user_id, snapshot, work),
+    )
+
+
+async def _render_and_send_snapshot_chart(message, context, user_id, snapshot, work):
+    now = datetime.now(TZ)
+    pricing_code = snapshot.pricing_asset_code or snapshot.asset_code
+    await work.progress(f'正在加载 {pricing_code} 历史行情并生成图表。')
+    hist_df = await _load_chart_history(context, pricing_code, now)
+    work.check()
+    series, trend_channel = build_chart_series_for_snapshot(snapshot, hist_df)
+    png_bytes = await asyncio.to_thread(
+        render_opportunity_chart, snapshot, series, trend_channel=trend_channel,
+    )
+    work.check()
+    await message.reply_photo(
+        photo=io.BytesIO(png_bytes),
+        filename=f'opchart_{snapshot.asset_code}.png',
+        caption=_chart_caption(snapshot, trend_channel),
+        parse_mode='HTML',
+    )
+    return f'图表已生成：{snapshot.asset_code}（{snapshot.total_score:.0f}/100）。'
+
+
+async def run_chart_for_rule(message, context, user_id: int, rule):
+    """Evaluate one rule with on-demand long history and send a diagnostic chart card."""
+    await task_manager(context).submit(
+        user_id, message, '生成诊断图表',
+        lambda work: _evaluate_and_send_rule_chart(message, context, user_id, rule, work),
+    )
+
+
+async def _evaluate_and_send_rule_chart(message, context, user_id, rule, work):
+    now = datetime.now(TZ)
+    if not rule_is_current(rule):
+        return '规则已变更或删除，已跳过图表生成。'
+    pricing_code = resolve_pricing_asset_code(rule)
+    await work.progress(f'正在加载 {pricing_code} 长历史行情。')
+    hist_df = await _load_chart_history(context, pricing_code, now)
+    work.check()
+    if not rule_is_current(rule):
+        return '规则已变更或删除，已跳过图表生成。'
+
+    eval_hist_df = (
+        hist_df
+        if hist_df is not None and runtime_history_is_usable(hist_df, TECHNICAL_HISTORY_DAYS, now)
+        else None
+    )
+    eval_long_df = (
+        hist_df
+        if hist_df is not None and long_history_is_usable(hist_df, DRAWDOWN_HISTORY_DAYS, now)
+        else None
+    )
+    await work.progress(f'正在计算规则 {rule["id"]} 评分并渲染图表。')
+    snapshot = await evaluate_opportunity(
+        rule, context, hist_df=eval_hist_df, long_hist_df=eval_long_df,
+    )
+    work.check()
+    if not rule_is_current(rule):
+        return '规则已变更或删除，已跳过图表生成。'
+
+    snapshot_id = save_opportunity_snapshot(snapshot, critical=True)
+    record_rule_evaluation(rule['id'], snapshot)
+    chart_hist_df = hist_df
+    if chart_hist_df is None:
+        chart_hist_df = context.bot_data.get(KEY_HIST_CACHE, {}).get(pricing_code)
+    series, trend_channel = build_chart_series_for_snapshot(snapshot, chart_hist_df)
+    png_bytes = await asyncio.to_thread(
+        render_opportunity_chart, snapshot, series, trend_channel=trend_channel,
+    )
+    work.check()
+    markup = InlineKeyboardMarkup([[button('完整明细', user_id, 'details', snapshot_id)]])
+    await message.reply_photo(
+        photo=io.BytesIO(png_bytes),
+        filename=f'opchart_{snapshot.asset_code}.png',
+        caption=_chart_caption(snapshot, trend_channel),
+        parse_mode='HTML',
+        reply_markup=markup,
+    )
+    return f'图表已生成：规则 {rule["id"]}（{snapshot.total_score:.0f}/100）。'
 
 
 async def rule_callback(update, context):
@@ -224,37 +414,20 @@ async def rule_callback(update, context):
             await _edit(query, *rule_page(user_id, value))
             return
         if action == 'details':
-            saved = db_execute('''SELECT s.*, r.asset_code, r.asset_name,
-                r.pricing_asset_code AS rule_pricing_asset_code,
-                r.benchmark_code, r.benchmark_name
-                FROM opportunity_snapshots s JOIN opportunity_rules r ON r.id = s.rule_id
-                WHERE s.id = ? AND r.user_id = ?''',
-                (value, user_id), fetchone=True, swallow_errors=False)
-            if saved is None:
+            snapshot = load_saved_snapshot(value, user_id)
+            if snapshot is None:
                 await _edit(query, '该结果已删除或不属于您，请重新查询。')
                 return
-            data = dict(saved)
-            data['asset_name'] = data['asset_name'] or data['asset_code']
-            data['benchmark_name'] = data['benchmark_name'] or data['benchmark_code']
-            if not data.get('pricing_asset_code'):
-                data['pricing_asset_code'] = data.get('rule_pricing_asset_code')
-            data['crowding_score'] = round(
-                max(
-                    0.0,
-                    float(data.get('total_score') or 0)
-                    - float(data.get('valuation_score') or 0)
-                    - float(data.get('long_term_score') or 0)
-                    - float(data.get('tactical_score') or 0),
-                ),
-                2,
-            )
-            data['data_notes'] = json.loads(data['data_notes'] or '[]')
-            if data.get('active_model_available') is not None:
-                data['active_model_available'] = bool(data['active_model_available'])
-            snapshot = OpportunitySnapshot(**{f.name: data[f.name] for f in fields(OpportunitySnapshot) if f.name in data})
             # Read exactly the summary's persisted snapshot: expanding never fetches providers.
             for chunk in format_opportunity_chunks(snapshot):
                 await query.message.reply_html(chunk)
+            return
+        if action == 'chart':
+            snapshot = load_saved_snapshot(value, user_id)
+            if snapshot is None:
+                await _edit(query, '该结果已删除或不属于您，请重新查询。')
+                return
+            await run_chart_for_snapshot(query.message, context, user_id, snapshot)
             return
         rule = owned_rule(user_id, value)
         if rule is None:

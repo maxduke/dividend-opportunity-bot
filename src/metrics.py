@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import date
 import math
 import statistics
 from typing import Iterable, Optional, Sequence
 
+import numpy as np
 import pandas as pd
 
 from .scoring_config import (
@@ -95,6 +98,122 @@ def calculate_52w_high(closes: Iterable[float]) -> Optional[float]:
     if len(values) < 252:
         return None
     return max(values[-252:])
+
+
+def calculate_52w_low(closes: Iterable[float]) -> Optional[float]:
+    values = _valid_values(closes)
+    if len(values) < 252:
+        return None
+    return min(values[-252:])
+
+
+def calculate_52w_position(
+    current_price: Optional[float],
+    low_52w: Optional[float],
+    high_52w: Optional[float],
+) -> Optional[float]:
+    current = _finite_float(current_price)
+    low = _finite_float(low_52w)
+    high = _finite_float(high_52w)
+    if current is None or low is None or high is None or high <= low:
+        return None
+    return max(0.0, min(1.0, (current - low) / (high - low)))
+
+
+def calculate_ma200_reference_prices(ma200: Optional[float]) -> Optional[dict[str, float]]:
+    base = _finite_float(ma200)
+    if base is None or base <= 0:
+        return None
+    return {
+        "ma200": base,
+        "minus_5": base * 0.95,
+        "minus_10": base * 0.90,
+        "plus_10": base * 1.10,
+    }
+
+
+def calculate_history_summary(values: Iterable[float]) -> Optional[tuple[float, float, float]]:
+    valid = _valid_values(values)
+    if not valid:
+        return None
+    return (float(sum(valid) / len(valid)), float(min(valid)), float(max(valid)))
+
+
+@dataclass(frozen=True)
+class LogTrendChannel:
+    """Log-linear OLS regression trend channel (purely diagnostic)."""
+
+    dates: list[date]
+    prices: np.ndarray
+    trend: np.ndarray
+    upper_1: np.ndarray
+    lower_1: np.ndarray
+    upper_2: np.ndarray
+    lower_2: np.ndarray
+    current_z: float
+    annualized_growth: float
+    sigma_pct: float
+    start_date: date
+    end_date: date
+    obs_count: int
+    span_years: float
+
+
+def calculate_log_trend_channel(
+    closes: pd.Series,
+    *,
+    min_obs: int = 504,
+    min_span_years: float = 2.0,
+) -> Optional[LogTrendChannel]:
+    """Fit a log-linear OLS channel over positive finite closes; diagnostic only."""
+    if closes is None or closes.empty:
+        return None
+    normalized = _normalize_date_series(closes)
+    if len(normalized) < min_obs:
+        return None
+    dates = [ts.date() for ts in normalized.index]
+    start_date = dates[0]
+    end_date = dates[-1]
+    span_years = (end_date - start_date).days / 365.0
+    if span_years < min_span_years:
+        return None
+    prices = normalized.to_numpy(dtype=float)
+    if not np.all(np.isfinite(prices)) or np.any(prices <= 0):
+        return None
+    elapsed_years = np.array([(d - start_date).days / 365.25 for d in dates], dtype=float)
+    log_prices = np.log(prices)
+    try:
+        slope, intercept = np.polyfit(elapsed_years, log_prices, 1)
+    except (np.linalg.LinAlgError, ValueError, TypeError):
+        return None
+    if not (math.isfinite(slope) and math.isfinite(intercept)):
+        return None
+    fitted_log = intercept + slope * elapsed_years
+    residuals = log_prices - fitted_log
+    sigma = float(np.std(residuals, ddof=1))
+    if not math.isfinite(sigma) or sigma <= 1e-12:
+        return None
+    current_z = float(residuals[-1] / sigma)
+    annualized_growth = math.exp(float(slope)) - 1.0
+    sigma_pct = math.exp(sigma) - 1.0
+    if not (math.isfinite(current_z) and math.isfinite(annualized_growth) and math.isfinite(sigma_pct)):
+        return None
+    return LogTrendChannel(
+        dates=dates,
+        prices=prices,
+        trend=np.exp(fitted_log),
+        upper_1=np.exp(fitted_log + sigma),
+        lower_1=np.exp(fitted_log - sigma),
+        upper_2=np.exp(fitted_log + 2.0 * sigma),
+        lower_2=np.exp(fitted_log - 2.0 * sigma),
+        current_z=current_z,
+        annualized_growth=annualized_growth,
+        sigma_pct=sigma_pct,
+        start_date=start_date,
+        end_date=end_date,
+        obs_count=len(dates),
+        span_years=span_years,
+    )
 
 
 def calculate_52w_drawdown(current_price: Optional[float], high_52w: Optional[float]) -> Optional[float]:

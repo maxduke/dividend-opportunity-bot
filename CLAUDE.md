@@ -19,9 +19,10 @@ src/
 ├── provider_bootstrap.py # 可选 akshare-proxy-patch 启动配置（hithink 模式自动跳过）
 ├── valuation_fetcher.py # 指数估值（中证/ETF持仓加权/CSV导入）与中国十年国债获取、缓存、持久化
 ├── presets.py         # 经核实的场外联接代理、场内ETF与估值基准预设注册表
-├── metrics.py         # Opportunity V1/V2 指标与评分纯函数
+├── metrics.py         # Opportunity V1/V2 指标、辅助诊断（52周位置/参考价/对数趋势通道）与评分纯函数
 ├── scoring_config.py  # 集中的 V1/V2 评分阈值与门控常量
 ├── opportunity.py     # Opportunity 评估、门控、消息格式与告警判断
+├── chart_renderer.py  # 无头 OO-Matplotlib 诊断图表卡片渲染器
 ├── market.py          # XSHG 交易日历与超出覆盖期的 AKShare 按日回退
 ├── handlers.py        # 所有 Telegram 命令处理器（@whitelisted_only/@admin_only）
 ├── jobs.py            # 后台定时任务：check_opportunity_job、daily_briefing_job

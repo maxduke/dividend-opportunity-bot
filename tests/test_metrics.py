@@ -261,3 +261,68 @@ def test_high_risk_warning_and_dca_recommendation():
     assert recommend_dca_action("MODERATE") == "1.5x"
     assert recommend_dca_action("STRONG") == "2x"
     assert recommend_dca_action("RARE") == "3x"
+
+
+def test_diagnostic_52w_position_ma200_refs_and_history_summary():
+    from src.metrics import (
+        calculate_52w_low,
+        calculate_52w_position,
+        calculate_history_summary,
+        calculate_ma200_reference_prices,
+    )
+
+    assert calculate_52w_low([1.0] * 251) is None
+    assert calculate_52w_low([2.0] + [1.5] * 250 + [1.2]) == pytest.approx(1.2)
+    assert calculate_52w_position(1.5, 1.0, 2.0) == pytest.approx(0.5)
+    assert calculate_52w_position(0.8, 1.0, 2.0) == pytest.approx(0.0)
+    assert calculate_52w_position(2.5, 1.0, 2.0) == pytest.approx(1.0)
+    assert calculate_52w_position(1.5, 2.0, 2.0) is None
+    assert calculate_52w_position(None, 1.0, 2.0) is None
+
+    refs = calculate_ma200_reference_prices(2.0)
+    assert refs == {
+        "ma200": pytest.approx(2.0),
+        "minus_5": pytest.approx(1.9),
+        "minus_10": pytest.approx(1.8),
+        "plus_10": pytest.approx(2.2),
+    }
+    assert calculate_ma200_reference_prices(0) is None
+    assert calculate_ma200_reference_prices(None) is None
+
+    assert calculate_history_summary([2.0, 4.0, 6.0]) == (4.0, 2.0, 6.0)
+    assert calculate_history_summary([float("nan"), float("inf")]) is None
+    assert calculate_history_summary([]) is None
+
+
+def test_log_trend_channel_exact_fit_and_guards():
+    import math
+    import numpy as np
+    from src.metrics import calculate_log_trend_channel
+
+    # Insufficient obs -> None
+    short_dates = pd.bdate_range("2023-01-02", periods=503)
+    assert calculate_log_trend_channel(pd.Series([1.0] * 503, index=short_dates)) is None
+
+    # Sufficient obs but < 2 years span -> None (calendar days compressed)
+    tight_dates = pd.date_range("2025-01-01", periods=510, freq="D")
+    assert calculate_log_trend_channel(pd.Series(np.linspace(1.0, 1.2, 510), index=tight_dates)) is None
+
+    # Exact flat series (zero residual variance) -> None
+    flat_dates = pd.bdate_range("2022-01-03", periods=600)
+    assert calculate_log_trend_channel(pd.Series([1.5] * 600, index=flat_dates)) is None
+
+    # Exact exponential trend + known alternating residual
+    dates = pd.bdate_range("2022-01-03", periods=600)
+    t = np.array([(d.date() - dates[0].date()).days / 365.25 for d in dates])
+    annual_g = 0.10
+    slope = math.log(1.0 + annual_g)
+    eps = np.where(np.arange(600) % 2 == 0, 0.05, -0.05)
+    prices = np.exp(slope * t + eps)
+    ch = calculate_log_trend_channel(pd.Series(prices, index=dates))
+    assert ch is not None
+    assert ch.obs_count == 600
+    assert ch.annualized_growth == pytest.approx(annual_g, abs=1e-2)
+    assert ch.current_z < 0  # last index 599 is odd -> negative residual
+    assert ch.upper_1.shape == (600,)
+    assert ch.lower_2.shape == (600,)
+    assert ch.span_years >= 2.0

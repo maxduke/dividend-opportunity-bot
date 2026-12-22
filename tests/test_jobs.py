@@ -347,7 +347,7 @@ def test_command_menu_has_only_opportunity_product_surface(monkeypatch):
     commands = {item.command for item in bot.set_my_commands.await_args.args[0]}
     assert {
         "start", "help", "briefing", "addop", "delop", "oplist", "opon", "opoff",
-        "opcheck", "opthreshold", "proxy_status", "task", "cancel",
+        "opcheck", "opchart", "opthreshold", "proxy_status", "task", "cancel",
     } == commands
     assert application.bot_data[KEY_HIST_FAILURE_CACHE] == {}
     assert not {"add", "del", "list", "on", "off", "check"} & commands
