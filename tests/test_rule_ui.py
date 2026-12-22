@@ -471,3 +471,118 @@ def test_persisted_drawdown_snapshot_renders_without_refetch_and_legacy_renders_
     legacy_rendered = update2.callback_query.message.reply_html.await_args.args[0]
     assert '回撤与风险（研究指标）' not in legacy_rendered
     assert '62 / 100' in legacy_rendered
+
+
+def test_query_summary_includes_chart_button_and_chart_callback_preserves_baseline(rules_db, monkeypatch):
+    import pandas as pd
+
+    snap = snapshot(rid=1, score=68)
+    snap.ma200 = 1.05
+    snap.ma200_deviation = 0.0476
+    snap.low_52w = 0.95
+    snap.high_52w = 1.25
+    snap.position_52w = 0.50
+    snap.technical_price_date = '2026-09-09'
+    monkeypatch.setattr(rule_ui, 'evaluate_opportunity', AsyncMock(return_value=snap))
+
+    msg = message()
+    msg.reply_photo = AsyncMock()
+
+    async def run():
+        context = SimpleNamespace(bot_data={})
+        await rule_ui.run_query(msg, context, 9, [rule_ui.owned_rule(9, 1)])
+        await (task_manager(context).active.get(9) or task_manager(context).recent[9]).task
+        buttons = msg.reply_html.await_args.kwargs['reply_markup'].inline_keyboard[0]
+        assert buttons[0].text == '完整明细'
+        assert buttons[1].text == '查看图表'
+        assert ':chart:' in buttons[1].callback_data
+        assert '52周位置 50%' in msg.reply_html.await_args.args[0]
+
+        # Seed a baseline so we verify chart callback never changes it.
+        rules_db.execute(
+            "UPDATE opportunity_rules SET last_monitor_score=55, last_monitor_level='WATCH' WHERE id=1"
+        )
+        rules_db.commit()
+
+        # Wrong owner must be rejected before spawning any task.
+        wrong_update = callback(buttons[1].callback_data, uid=8)
+        wrong_update.callback_query.message.reply_photo = AsyncMock()
+        await rule_ui.rule_callback(wrong_update, context)
+        wrong_update.callback_query.message.reply_photo.assert_not_awaited()
+
+        # Owner gets PNG photo via background task.
+        dates = pd.bdate_range('2024-01-01', periods=550)
+        hist = pd.DataFrame({'收盘': [1.0 + i * 0.0005 for i in range(550)]}, index=dates)
+        hist.attrs['price_basis'] = 'qfq'
+        monkeypatch.setattr(rule_ui, '_load_chart_history', AsyncMock(return_value=hist))
+
+        ok_update = callback(buttons[1].callback_data, uid=9)
+        ok_update.callback_query.message.reply_photo = AsyncMock()
+        await rule_ui.rule_callback(ok_update, context)
+        await (task_manager(context).active.get(9) or task_manager(context).recent[9]).task
+        ok_update.callback_query.message.reply_photo.assert_awaited_once()
+        row = rule_ui.owned_rule(9, 1)
+        assert (row['last_monitor_score'], row['last_monitor_level']) == (55, 'WATCH')
+
+    asyncio.run(run())
+
+
+def test_opchart_command_validates_args_and_sends_photo_without_moving_baseline(rules_db, monkeypatch):
+    import pandas as pd
+
+    rules_db.execute(
+        "UPDATE opportunity_rules SET last_monitor_score=50, last_monitor_level='WATCH' WHERE id=1"
+    )
+    rules_db.commit()
+
+    bad_msg = message()
+    asyncio.run(handlers.chart_opportunity_command(
+        SimpleNamespace(effective_user=SimpleNamespace(id=9), message=bad_msg),
+        SimpleNamespace(args=[], bot_data={}),
+    ))
+    assert '正确格式：/opchart' in bad_msg.reply_text.await_args.args[0]
+
+    snap = snapshot(rid=1, score=74)
+    snap.technical_price_date = '2026-09-09'
+    dates = pd.bdate_range('2024-01-01', periods=550)
+    hist = pd.DataFrame({'收盘': [1.0 + i * 0.0005 for i in range(550)]}, index=dates)
+    hist.attrs['price_basis'] = 'qfq'
+    monkeypatch.setattr(rule_ui, '_load_chart_history', AsyncMock(return_value=hist))
+    monkeypatch.setattr(rule_ui, 'evaluate_opportunity', AsyncMock(return_value=snap))
+
+    ok_msg = message()
+    ok_msg.reply_photo = AsyncMock()
+
+    async def run():
+        context = SimpleNamespace(args=['1'], bot_data={})
+        await handlers.chart_opportunity_command(
+            SimpleNamespace(effective_user=SimpleNamespace(id=9), message=ok_msg),
+            context,
+        )
+        await (task_manager(context).active.get(9) or task_manager(context).recent[9]).task
+
+    asyncio.run(run())
+    ok_msg.reply_photo.assert_awaited_once()
+    kwargs = ok_msg.reply_photo.await_args.kwargs
+    assert kwargs['photo'].getvalue().startswith(b'\x89PNG\r\n\x1a\n')
+    assert kwargs['reply_markup'].inline_keyboard[0][0].text == '完整明细'
+    row = rule_ui.owned_rule(9, 1)
+    assert (row['last_monitor_score'], row['last_monitor_level']) == (50, 'WATCH')
+    assert row['last_score'] == 74
+
+
+def test_deleted_snapshot_details_on_photo_message_edits_caption(rules_db):
+    msg = message()
+    msg.photo = [object()]
+    query = SimpleNamespace(
+        data='op:9:details:99999',
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        edit_message_caption=AsyncMock(),
+        message=msg,
+    )
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=9), callback_query=query)
+    asyncio.run(rule_ui.rule_callback(update, SimpleNamespace()))
+    query.edit_message_caption.assert_awaited_once()
+    assert '已删除' in query.edit_message_caption.await_args.kwargs['caption']
+    query.edit_message_text.assert_not_awaited()

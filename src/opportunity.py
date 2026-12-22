@@ -66,10 +66,15 @@ from .metrics import (
     assess_high_risk_warning,
     calculate_52w_drawdown,
     calculate_52w_high,
+    calculate_52w_low,
+    calculate_52w_position,
     calculate_crowding_ratio,
     calculate_dividend_bond_ratio,
+    calculate_history_summary,
+    calculate_ma,
     calculate_ma200,
     calculate_ma200_deviation,
+    calculate_ma200_reference_prices,
     calculate_ma60_deviation,
     calculate_percentile,
     calculate_relative_strength_60d,
@@ -121,6 +126,15 @@ class OpportunitySnapshot:
     ma200_deviation: Optional[float] = None
     high_52w: Optional[float] = None
     drawdown_52w: Optional[float] = None
+    low_52w: Optional[float] = None
+    position_52w: Optional[float] = None
+    ma60: Optional[float] = None
+    dy_history_mean: Optional[float] = None
+    dy_history_min: Optional[float] = None
+    dy_history_max: Optional[float] = None
+    spread_history_mean: Optional[float] = None
+    spread_history_min: Optional[float] = None
+    spread_history_max: Optional[float] = None
     pe1: Optional[float] = None
     pe2: Optional[float] = None
     dividend_yield1: Optional[float] = None
@@ -458,12 +472,15 @@ async def evaluate_opportunity(
     )
     ma200 = calculate_ma200(closes) if technical_basis_available and historical_closes >= 200 else None
     ma_deviation = calculate_ma200_deviation(current_price, ma200)
+    ma60 = calculate_ma(closes, 60) if technical_basis_available and historical_closes >= 60 else None
     ma60_deviation = (
         calculate_ma60_deviation(current_price, closes)
         if technical_basis_available and historical_closes >= 60
         else None
     )
     high_52w = calculate_52w_high(closes) if technical_basis_available and historical_closes >= 252 else None
+    low_52w = calculate_52w_low(closes) if technical_basis_available and historical_closes >= 252 else None
+    position_52w = calculate_52w_position(current_price, low_52w, high_52w)
     drawdown = calculate_52w_drawdown(current_price, high_52w)
     rsi6 = calculate_rsi(closes) if technical_basis_available and not closes.empty else None
     rsi14 = (
@@ -560,6 +577,8 @@ async def evaluate_opportunity(
     cn10y_source = None
     dy_history_complete = False
     spread_history_complete = False
+    dy_history_mean = dy_history_min = dy_history_max = None
+    spread_history_mean = spread_history_min = spread_history_max = None
     if valuation and valuation_date:
         cutoff = (
             pd.Timestamp(valuation_date)
@@ -571,6 +590,9 @@ async def evaluate_opportunity(
         dy_observations, dy_span_years, dy_history_complete = _history_maturity(dy_dated_values)
         if dy_history_complete and dividend_yield_used is not None:
             dy_percentile = calculate_percentile(dividend_yield_used, dy_history)
+            dy_summary = calculate_history_summary(dy_history)
+            if dy_summary is not None:
+                dy_history_mean, dy_history_min, dy_history_max = dy_summary
             notes.append(
                 f"股息率历史：{dy_observations} 条，跨度 {dy_span_years:.1f} 年；已使用历史分位"
             )
@@ -609,6 +631,9 @@ async def evaluate_opportunity(
         spread_observations, spread_span_years, spread_history_complete = _history_maturity(spread_rows)
         if spread_history_complete and spread is not None:
             spread_percentile = calculate_percentile(spread, spread_values)
+            spread_summary = calculate_history_summary(spread_values)
+            if spread_summary is not None:
+                spread_history_mean, spread_history_min, spread_history_max = spread_summary
             notes.append(
                 f"股息率—国债利差历史：{spread_observations} 条，跨度 {spread_span_years:.1f} 年；已使用历史分位"
             )
@@ -809,6 +834,15 @@ async def evaluate_opportunity(
         ma200_deviation=ma_deviation,
         high_52w=high_52w,
         drawdown_52w=drawdown,
+        low_52w=low_52w,
+        position_52w=position_52w,
+        ma60=ma60,
+        dy_history_mean=dy_history_mean,
+        dy_history_min=dy_history_min,
+        dy_history_max=dy_history_max,
+        spread_history_mean=spread_history_mean,
+        spread_history_min=spread_history_min,
+        spread_history_max=spread_history_max,
         pe1=pe1,
         pe2=pe2,
         pb=pb,
@@ -962,7 +996,10 @@ def save_opportunity_snapshot(
         """
         INSERT INTO opportunity_snapshots (
             rule_id, snapshot_at, price, rsi6, ma200, ma200_deviation,
-            high_52w, drawdown_52w, pe1, pe2, pb, dividend_yield1, dividend_yield2,
+            high_52w, drawdown_52w, low_52w, position_52w, ma60,
+            dy_history_mean, dy_history_min, dy_history_max,
+            spread_history_mean, spread_history_min, spread_history_max,
+            pe1, pe2, pb, dividend_yield1, dividend_yield2,
             dividend_yield_used, dividend_yield_percentile, cn10y,
             dividend_bond_spread, spread_percentile, dividend_yield_score,
             spread_score, valuation_score, long_term_score, tactical_score,
@@ -981,7 +1018,7 @@ def save_opportunity_snapshot(
             shadow_drawdown_score, shadow_total_score, shadow_level, shadow_reason,
             active_model_available, ma200_score, drawdown_score,
             alert_sent, spot_price
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             snapshot.rule_id,
@@ -992,6 +1029,15 @@ def save_opportunity_snapshot(
             snapshot.ma200_deviation,
             snapshot.high_52w,
             snapshot.drawdown_52w,
+            snapshot.low_52w,
+            snapshot.position_52w,
+            snapshot.ma60,
+            snapshot.dy_history_mean,
+            snapshot.dy_history_min,
+            snapshot.dy_history_max,
+            snapshot.spread_history_mean,
+            snapshot.spread_history_min,
+            snapshot.spread_history_max,
             snapshot.pe1,
             snapshot.pe2,
             snapshot.pb,
@@ -1399,6 +1445,57 @@ def _format_drawdown_diagnostic_section(snapshot: OpportunitySnapshot) -> str:
     )
 
 
+def _position_bar(position: float, width: int = 10) -> str:
+    clamped = max(0.0, min(1.0, float(position)))
+    filled = int(round(clamped * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def snapshot_one_line_summary(snapshot: OpportunitySnapshot) -> str:
+    """Concise diagnostic synthesis without trading directives."""
+    parts: list[str] = []
+    if snapshot.dividend_bond_spread is not None:
+        if snapshot.spread_percentile is not None:
+            parts.append(
+                f"利差 {snapshot.dividend_bond_spread:+.2f}（分位 {snapshot.spread_percentile * 100:.0f}%）"
+            )
+        else:
+            parts.append(f"利差 {snapshot.dividend_bond_spread:+.2f}")
+    elif snapshot.dividend_yield_used is not None:
+        parts.append(f"股息率 {snapshot.dividend_yield_used:.2f}%")
+
+    if snapshot.ma200_deviation is not None:
+        dev = snapshot.ma200_deviation * 100
+        if dev <= -5:
+            pos_hint = "低于年线"
+        elif dev <= 5:
+            pos_hint = "贴近均线"
+        else:
+            pos_hint = "高于年线"
+        parts.append(f"MA200 {dev:+.1f}%({pos_hint})")
+    elif snapshot.position_52w is not None:
+        parts.append(f"52周位置 {snapshot.position_52w * 100:.0f}%")
+
+    if snapshot.rsi14 is not None:
+        rsi = snapshot.rsi14
+        if rsi < 35:
+            rsi_hint = "偏超卖"
+        elif rsi < 50:
+            rsi_hint = "偏弱"
+        elif rsi <= 65:
+            rsi_hint = "中性"
+        else:
+            rsi_hint = "偏强"
+        parts.append(f"RSI14 {rsi:.0f}({rsi_hint})")
+
+    if snapshot.crowding_level == "OVERHEATED":
+        parts.append("拥挤过热")
+    elif snapshot.crowding_level == "LOW":
+        parts.append("低拥挤")
+
+    return " · ".join(parts) if parts else "当前数据有限，请结合明细观察"
+
+
 def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optional[str] = None) -> str:
     icon = level_icon(snapshot.level)
     safe_asset = html.escape(snapshot.asset_name)
@@ -1513,11 +1610,52 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     risk = snapshot_risk_warning(snapshot)
     risk_line = f"{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n" if risk in HIGH_RISK_WARNING_LABELS else ""
     dca_line = f"参考定投：{html.escape(snapshot_dca_action(snapshot))}\n"
+    conclusion_line = f"结论：{html.escape(snapshot_one_line_summary(snapshot))}\n"
+
+    dy_range_line = (
+        f"股息率区间（近{VALUATION_PERCENTILE_LOOKBACK_YEARS}年）："
+        f"均值 {snapshot.dy_history_mean:.2f}%（{snapshot.dy_history_min:.2f}% ~ {snapshot.dy_history_max:.2f}%）\n"
+        if (
+            snapshot.dy_history_mean is not None
+            and snapshot.dy_history_min is not None
+            and snapshot.dy_history_max is not None
+        )
+        else ""
+    )
+    spread_range_line = (
+        f"利差区间（近{VALUATION_PERCENTILE_LOOKBACK_YEARS}年）："
+        f"均值 {snapshot.spread_history_mean:.2f}（{snapshot.spread_history_min:.2f} ~ {snapshot.spread_history_max:.2f}）\n"
+        if (
+            snapshot.spread_history_mean is not None
+            and snapshot.spread_history_min is not None
+            and snapshot.spread_history_max is not None
+        )
+        else ""
+    )
+    position_52w_line = (
+        f"52周位置：{snapshot.position_52w * 100:.0f}% [{_position_bar(snapshot.position_52w)}]"
+        f"（低 {f(snapshot.low_52w, 3)} ~ 高 {f(snapshot.high_52w, 3)}）\n"
+        if snapshot.position_52w is not None
+        else ""
+    )
+    ma_refs = calculate_ma200_reference_prices(snapshot.ma200)
+    if ma_refs is not None:
+        ref_parts = [
+            f"MA200 {ma_refs['ma200']:.3f}",
+            f"-5% {ma_refs['minus_5']:.3f}",
+            f"-10% {ma_refs['minus_10']:.3f}",
+        ]
+        if snapshot.ma200_deviation is not None and snapshot.ma200_deviation >= 0.05:
+            ref_parts.append(f"+10%警戒 {ma_refs['plus_10']:.3f}")
+        ref_prices_line = f"参考价位：{' | '.join(ref_parts)}\n"
+    else:
+        ref_prices_line = ""
     drawdown_section = _format_drawdown_diagnostic_section(snapshot)
     return (
         f"{icon} <b>红利机会 · {html.escape(_display_label(OPPORTUNITY_LEVEL_LABELS, snapshot.level))}</b>\n"
         f"评分：<b>{snapshot.total_score:.0f} / 100</b>\n"
         f"{dca_line}"
+        f"{conclusion_line}"
         f"{risk_line}"
         f"{delta_line}\n"
         f"{partial_warning}"
@@ -1533,7 +1671,9 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"PE2：{f(snapshot.pe2, 2)}\n"
         f"{pb_line}\n"
         f"历史分位：{percentile}\n"
+        f"{dy_range_line}"
         f"利差分位：{spread_percentile}\n"
+        f"{spread_range_line}"
         f"{pe_pct_line}"
         f"{pb_pct_line}"
         f"评分模式：<code>{html.escape(_display_label(SCORING_MODE_LABELS, snapshot.scoring_mode))}</code>\n\n"
@@ -1544,7 +1684,9 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"📉 <b>长期</b> {snapshot.long_term_score:.0f} / 25\n\n"
         f"{price_lines}"
         f"MA200：{f(snapshot.ma200, 3)}\n"
-        f"偏离度：{f(None if snapshot.ma200_deviation is None else snapshot.ma200_deviation * 100, 2, '%')}\n\n"
+        f"偏离度：{f(None if snapshot.ma200_deviation is None else snapshot.ma200_deviation * 100, 2, '%')}\n"
+        f"{position_52w_line}"
+        f"{ref_prices_line}\n"
         f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / 20\n\n"
         f"RSI14：{f(snapshot.rsi14, 2)}\n\n"
         f"{crowding_section}"

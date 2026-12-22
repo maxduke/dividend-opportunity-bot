@@ -1348,3 +1348,37 @@ def test_benchmark_methodology_revision_note_appears_only_on_or_after_effective_
     assert snap_post.data_quality == snap_pre.data_quality
     assert any("2026-12-14 实施编制方案修订" in note for note in snap_post.data_notes)
     assert "2026-12-14 实施编制方案修订" in format_opportunity_detail(snap_post)
+
+
+def test_detail_shows_52w_position_reference_prices_and_valuation_ranges():
+    snap = _snapshot(68, "MODERATE")
+    snap.price = 1.579
+    snap.spot_price = 1.579
+    snap.ma200 = 1.546
+    snap.ma200_deviation = 0.0214
+    snap.low_52w = 1.363
+    snap.high_52w = 1.662
+    snap.position_52w = 0.722
+    snap.dividend_yield_used = 4.78
+    snap.dividend_bond_spread = 3.27
+    snap.spread_percentile = 0.54
+    snap.dy_history_mean = 4.92
+    snap.dy_history_min = 3.80
+    snap.dy_history_max = 6.10
+    snap.spread_history_mean = 2.95
+    snap.spread_history_min = 1.50
+    snap.spread_history_max = 4.80
+    snap.rsi14 = 42.1
+    snap.crowding_level = "NORMAL"
+
+    detail = format_opportunity_detail(snap)
+    assert "结论：" in detail
+    assert "利差 +3.27（分位 54%）" in detail
+    assert "股息率区间（近5年）：均值 4.92%（3.80% ~ 6.10%）" in detail
+    assert "利差区间（近5年）：均值 2.95（1.50 ~ 4.80）" in detail
+    assert "52周位置：72%" in detail and "低 1.363 ~ 高 1.662" in detail
+    assert "参考价位：MA200 1.546 | -5% 1.469 | -10% 1.391" in detail
+    assert "+10%警戒" not in detail
+
+    snap.ma200_deviation = 0.08
+    assert "+10%警戒 1.701" in format_opportunity_detail(snap)

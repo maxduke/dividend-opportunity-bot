@@ -231,7 +231,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /delop <code>ID</code> - 删除机会监控
 /oplist - 查看机会监控
 /opon <code>ID</code> / /opoff <code>ID</code> - 开关机会监控
-/opcheck [ID] - 查询摘要，按钮展开完整明细
+/opcheck [ID] - 查询摘要，按钮展开完整明细或图表
+/opchart <code>ID</code> - 生成诊断图表卡片（含趋势通道、价位标尺与得分拆解）
 /opthreshold <code>ID 分数</code> - 修改告警阈值（0–100）
 /task - 查看当前或最近的后台任务
 /cancel - 取消自己的当前后台任务
@@ -573,6 +574,22 @@ async def check_opportunity_command(update: Update, context: ContextTypes.DEFAUL
         await update.message.reply_text("没有找到可查询的规则。暂停规则可使用 /opcheck ID 单独查询。")
         return
     await run_query(update.message, context, user_id, rules)
+
+
+@whitelisted_only
+async def chart_opportunity_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from .rule_ui import owned_rule, run_chart_for_rule
+
+    try:
+        rule_id = _positive_id(context.args)
+    except ValueError:
+        await update.message.reply_text("正确格式：/opchart <规则 ID>（可先使用 /oplist 查看 ID）")
+        return
+    rule = owned_rule(update.effective_user.id, rule_id)
+    if rule is None:
+        await update.message.reply_text("未找到该规则，或规则不属于您。")
+        return
+    await run_chart_for_rule(update.message, context, update.effective_user.id, rule)
 
 
 @whitelisted_only
