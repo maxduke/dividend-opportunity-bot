@@ -32,7 +32,11 @@ from .config import (
 )
 from .metrics import (
     LogTrendChannel,
+    calculate_52w_high,
+    calculate_52w_low,
     calculate_log_trend_channel,
+    calculate_ma,
+    calculate_ma200,
     calculate_ma200_reference_prices,
     score_crowding,
     score_ma200,
@@ -174,16 +178,65 @@ def _fmt(value: Optional[float], digits: int = 2, suffix: str = "", signed: bool
     return fmt.format(num, suffix)
 
 
+def price_display_info(snapshot: OpportunitySnapshot) -> tuple[str, Optional[float], Optional[str]]:
+    """Return (label, price_value, ruler_label) strictly matching ``technical_price_basis``."""
+    basis = snapshot.technical_price_basis
+    spot = _finite(snapshot.spot_price)
+    tech = _finite(snapshot.price)
+    if basis == "qfq_realtime":
+        return ("现价", spot if spot is not None else tech, "现价")
+    if basis == "qfq_history_close":
+        return ("历史收盘价", tech, "历史收盘")
+    if spot is not None:
+        return ("参考现价", spot, None)
+    return ("技术价", None, None)
+
+
+def degraded_score_labels(snapshot: OpportunitySnapshot) -> tuple[Optional[str], Optional[str]]:
+    """Return (badge_tag, notice) for degraded/fallback scores, matching detail view conditions."""
+    is_v2_fallback = getattr(snapshot, "active_model_available", None) is False
+    is_partial = snapshot.technical_price_basis == "unavailable"
+    model_name = snapshot.scoring_model or "候选模型"
+    if is_v2_fallback and is_partial:
+        return (
+            "V2降级·部分评分",
+            f"V2 降级评分（{model_name} 回撤不可用，仅供诊断） · 部分评分（不含 MA200/RSI14/拥挤度）",
+        )
+    if is_v2_fallback:
+        return (
+            "V2降级·仅供诊断",
+            f"V2 降级评分（{model_name} 回撤不可用，仅供诊断）",
+        )
+    if is_partial:
+        return (
+            "部分评分",
+            "部分评分（复权历史不可用，不含 MA200/RSI14/拥挤度）",
+        )
+    return (None, None)
+
+
+_BASIS_CHECK_REL_TOL = 1e-3
+_HISTORY_CLOSE_REL_TOL = 1e-4
+
+
 def build_chart_series_for_snapshot(
     snapshot: OpportunitySnapshot,
     hist_df: Optional[pd.DataFrame],
 ) -> tuple[Optional[pd.Series], Optional[LogTrendChannel]]:
-    """Build a qfq close series aligned to ``snapshot`` and its optional log trend channel."""
+    """Build a qfq close series aligned to ``snapshot`` and its optional log trend channel.
+
+    Returns ``(None, None)`` when adjustment-basis consistency cannot be confirmed
+    (e.g. an ex-dividend event shifted historical qfq prices after an older snapshot).
+    """
     if snapshot.technical_price_basis == "unavailable":
         return None, None
     if hist_df is None or hist_df.empty or "收盘" not in hist_df.columns:
         return None, None
     if hist_df.attrs.get("price_basis") != "qfq":
+        return None, None
+
+    asof = _parse_iso_date(snapshot.technical_price_date)
+    if asof is None:
         return None, None
 
     raw_closes = pd.to_numeric(hist_df["收盘"], errors="coerce")
@@ -202,9 +255,11 @@ def build_chart_series_for_snapshot(
         return None, None
     frame = frame.drop_duplicates("date", keep="last").sort_values("date")
 
-    asof = _parse_iso_date(snapshot.technical_price_date)
-    if asof is not None:
-        frame = frame[frame["date"] <= asof]
+    basis_asof = _parse_iso_date(hist_df.attrs.get("price_basis_asof"))
+    snap_date = _parse_iso_date(snapshot.snapshot_at) or asof
+    same_day_basis = basis_asof is not None and basis_asof == snap_date
+
+    frame = frame[frame["date"] <= asof]
     if frame.empty:
         return None, None
 
@@ -214,21 +269,48 @@ def build_chart_series_for_snapshot(
     )
 
     snap_price = _finite(snapshot.price)
+    asof_ts = pd.Timestamp(asof)
+    confirmed_anchors = 0
+
+    if snapshot.technical_price_basis == "qfq_history_close":
+        if snap_price is None or snap_price <= 0:
+            return None, None
+        if asof_ts in series.index:
+            hist_close = float(series.loc[asof_ts])
+            if abs(hist_close - snap_price) / max(snap_price, 1e-9) > _HISTORY_CLOSE_REL_TOL:
+                return None, None
+            confirmed_anchors += 1
+        elif not same_day_basis:
+            return None, None
+
+    candidate = series.copy()
     if (
         snap_price is not None
         and snap_price > 0
-        and asof is not None
         and snapshot.technical_price_basis in {"qfq_realtime", "qfq_history_close"}
     ):
-        asof_ts = pd.Timestamp(asof)
-        if asof_ts in series.index:
-            series.loc[asof_ts] = snap_price
-        else:
-            series.loc[asof_ts] = snap_price
-            series = series.sort_index()
+        candidate.loc[asof_ts] = snap_price
+        candidate = candidate.sort_index()
 
-    trend_channel = calculate_log_trend_channel(series)
-    return series, trend_channel
+    anchor_checks = [
+        (snapshot.ma200, calculate_ma200(candidate) if len(candidate) >= 200 else None),
+        (snapshot.ma60, calculate_ma(candidate, 60) if len(candidate) >= 60 else None),
+        (snapshot.high_52w, calculate_52w_high(candidate) if len(candidate) >= 252 else None),
+        (snapshot.low_52w, calculate_52w_low(candidate) if len(candidate) >= 252 else None),
+    ]
+    for expected_raw, actual_raw in anchor_checks:
+        expected = _finite(expected_raw)
+        actual = _finite(actual_raw)
+        if expected is not None and expected > 0 and actual is not None and actual > 0:
+            if abs(actual - expected) / max(abs(expected), 1e-9) > _BASIS_CHECK_REL_TOL:
+                return None, None
+            confirmed_anchors += 1
+
+    if not same_day_basis and confirmed_anchors == 0:
+        return None, None
+
+    trend_channel = calculate_log_trend_channel(candidate)
+    return candidate, trend_channel
 
 
 def _draw_card(fig: Figure, x: float, y: float, w: float, h: float) -> None:
@@ -271,26 +353,33 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         color=_TEXT_SECONDARY, va="center",
     )
 
-    # Smart DCA / risk line
+    # Smart DCA / risk / degraded-model notice line
     dca_text = snapshot_dca_action(snapshot)
     risk = snapshot_risk_warning(snapshot)
-    hint_text = f"参考定投：{dca_text}"
-    hint_color = _TEXT_SECONDARY
-    if risk in HIGH_RISK_WARNING_LABELS:
-        hint_text += f"  |  {'高位过热' if risk == 'OVERHEATED_HIGH' else '高位偏贵'}"
-        hint_color = _COLOR_HIGH
-    elif snapshot.crowding_level == "OVERHEATED":
-        hint_text += "  |  拥挤过热（已封顶）"
-        hint_color = "#C2410C"
+    badge_tag, degraded_notice = degraded_score_labels(snapshot)
+    if degraded_notice:
+        hint_text = degraded_notice
+        hint_color = "#B45309"
+    else:
+        hint_text = f"参考定投：{dca_text}"
+        hint_color = _TEXT_SECONDARY
+        if risk in HIGH_RISK_WARNING_LABELS:
+            hint_text += f"  |  {'高位过热' if risk == 'OVERHEATED_HIGH' else '高位偏贵'}"
+            hint_color = _COLOR_HIGH
+        elif snapshot.crowding_level == "OVERHEATED":
+            hint_text += "  |  拥挤过热（已封顶）"
+            hint_color = "#C2410C"
     fig.text(
         0.06, 0.864, hint_text,
-        fontproperties=_resolve_font_properties(size=9.0, weight="bold" if risk else "normal"),
+        fontproperties=_resolve_font_properties(size=8.6 if degraded_notice else 9.0, weight="bold" if (risk or degraded_notice) else "normal"),
         color=hint_color, va="center",
     )
 
-    # Right: score badge + level pill
+    # Right: score badge + level pill (+ degraded tag when applicable)
     level_label = OPPORTUNITY_LEVEL_LABELS.get(snapshot.level, snapshot.level or "中性")
     fg_color, bg_color = _LEVEL_COLORS.get(snapshot.level, _LEVEL_COLORS["NEUTRAL"])
+    if badge_tag:
+        fg_color, bg_color = ("#B45309", "#FEF3C7")
     badge = FancyBboxPatch(
         (0.755, 0.862), 0.185, 0.088,
         boxstyle="round,pad=0.006,rounding_size=0.014",
@@ -298,21 +387,43 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         facecolor=bg_color, edgecolor=fg_color, linewidth=1.2, zorder=1,
     )
     fig.add_artist(badge)
-    fig.text(
-        0.8475, 0.916, f"{snapshot.total_score:.0f} 分",
-        fontproperties=_resolve_font_properties(size=18, weight="bold"),
-        color=fg_color, ha="center", va="center", zorder=2,
-    )
-    fig.text(
-        0.8475, 0.880, level_label,
-        fontproperties=_resolve_font_properties(size=9.2, weight="bold"),
-        color=fg_color, ha="center", va="center", zorder=2,
-    )
+    if badge_tag:
+        fig.text(
+            0.8475, 0.922, f"{snapshot.total_score:.0f} 分",
+            fontproperties=_resolve_font_properties(size=16.5, weight="bold"),
+            color=fg_color, ha="center", va="center", zorder=2,
+        )
+        fig.text(
+            0.8475, 0.892, level_label,
+            fontproperties=_resolve_font_properties(size=8.8, weight="bold"),
+            color=fg_color, ha="center", va="center", zorder=2,
+        )
+        fig.text(
+            0.8475, 0.870, badge_tag,
+            fontproperties=_resolve_font_properties(size=7.0, weight="bold"),
+            color=fg_color, ha="center", va="center", zorder=2,
+        )
+    else:
+        fig.text(
+            0.8475, 0.916, f"{snapshot.total_score:.0f} 分",
+            fontproperties=_resolve_font_properties(size=18, weight="bold"),
+            color=fg_color, ha="center", va="center", zorder=2,
+        )
+        fig.text(
+            0.8475, 0.880, level_label,
+            fontproperties=_resolve_font_properties(size=9.2, weight="bold"),
+            color=fg_color, ha="center", va="center", zorder=2,
+        )
 
     # KPI strip at bottom of header card
-    display_price = snapshot.spot_price if snapshot.technical_price_basis == "qfq_realtime" and snapshot.spot_price is not None else snapshot.price
+    price_label, display_price, _ = price_display_info(snapshot)
+    if snapshot.technical_price_basis == "qfq_history_close":
+        short_date = snapshot.technical_price_date[5:10] if snapshot.technical_price_date and len(snapshot.technical_price_date) >= 10 else None
+        kpi_price_label = f"历史收盘({short_date})" if short_date else "历史收盘价"
+    else:
+        kpi_price_label = price_label
     kpis = [
-        ("当前价", _fmt(display_price, 3)),
+        (kpi_price_label, _fmt(display_price, 3)),
         ("股息率", _fmt(snapshot.dividend_yield_used, 2, "%")),
         ("股债利差", _fmt(snapshot.dividend_bond_spread, 2, "", signed=True)),
         ("PB", _fmt(snapshot.pb, 2)),
@@ -355,9 +466,14 @@ def _draw_trend_panel(
     )
 
     if trend_channel is None and (price_series is None or price_series.empty):
+        placeholder_msg = (
+            "复权历史行情不可用，暂无法绘制走势图"
+            if snapshot.technical_price_basis == "unavailable"
+            else "复权基准已变化或无法确认与快照一致，已保留快照指标并省略走势与 Z 值"
+        )
         fig.text(
-            0.5, 0.585, "复权历史行情不可用，暂无法绘制走势图",
-            fontproperties=_resolve_font_properties(size=10.5),
+            0.5, 0.585, placeholder_msg,
+            fontproperties=_resolve_font_properties(size=9.8),
             color=_TEXT_MUTED, ha="center", va="center",
         )
         return
@@ -571,11 +687,7 @@ def _draw_price_ruler(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     high_52w = _finite(snapshot.high_52w)
     ma200 = _finite(snapshot.ma200)
     ma60 = _finite(snapshot.ma60)
-    cur_price = _finite(
-        snapshot.spot_price
-        if snapshot.technical_price_basis == "qfq_realtime" and snapshot.spot_price is not None
-        else snapshot.price
-    )
+    _, cur_price, ruler_label = price_display_info(snapshot)
 
     if low_52w is not None:
         landmarks.append((low_52w, f"52周低\n{low_52w:.3f}", _TEXT_SECONDARY, False))
@@ -588,8 +700,8 @@ def _draw_price_ruler(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         landmarks.append((ma60, f"MA60\n{ma60:.3f}", _COLOR_MA60, False))
     if high_52w is not None:
         landmarks.append((high_52w, f"52周高\n{high_52w:.3f}", _TEXT_SECONDARY, False))
-    if cur_price is not None and cur_price > 0:
-        landmarks.append((cur_price, f"现价\n{cur_price:.3f}", _COLOR_PRICE, True))
+    if ruler_label is not None and cur_price is not None and cur_price > 0:
+        landmarks.append((cur_price, f"{ruler_label}\n{cur_price:.3f}", _COLOR_PRICE, True))
 
     if len(landmarks) < 2:
         fig.text(
@@ -642,8 +754,18 @@ def _draw_price_ruler(fig: Figure, snapshot: OpportunitySnapshot) -> None:
 
 def _draw_score_bars(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     _draw_card(fig, 0.035, 0.060, 0.93, 0.178)
+    is_v2_fallback = getattr(snapshot, "active_model_available", None) is False
+    is_partial = snapshot.technical_price_basis == "unavailable"
+    if is_v2_fallback and is_partial:
+        bars_title = "因子得分拆解（V2 降级诊断 · 部分评分）"
+    elif is_v2_fallback:
+        bars_title = "因子得分拆解（V2 降级诊断）"
+    elif is_partial:
+        bars_title = "因子得分拆解（部分评分）"
+    else:
+        bars_title = "因子得分拆解（总分 100）"
     fig.text(
-        0.06, 0.217, "因子得分拆解（总分 100）",
+        0.06, 0.217, bars_title,
         fontproperties=_resolve_font_properties(size=11.0, weight="bold"),
         color=_TEXT_PRIMARY, va="center",
     )

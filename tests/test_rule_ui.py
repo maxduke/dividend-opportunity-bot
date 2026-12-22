@@ -586,3 +586,40 @@ def test_deleted_snapshot_details_on_photo_message_edits_caption(rules_db):
     query.edit_message_caption.assert_awaited_once()
     assert '已删除' in query.edit_message_caption.await_args.kwargs['caption']
     query.edit_message_text.assert_not_awaited()
+
+
+def test_summary_distinguishes_history_close_and_unavailable_price_labels():
+    hist_snap = snapshot(rid=1, score=68)
+    hist_snap.price = 1.100
+    hist_snap.spot_price = 1.200
+    hist_snap.technical_price_basis = 'qfq_history_close'
+    hist_snap.technical_price_date = '2026-09-09'
+    text_hist = rule_ui.summary(hist_snap)
+    assert '历史收盘价 1.100（2026-09-09）' in text_hist
+    assert '现价 1.100' not in text_hist
+    assert '未使用实时行情' in text_hist
+
+    unavail_snap = snapshot(rid=1, score=30)
+    unavail_snap.price = 1.100
+    unavail_snap.spot_price = 1.200
+    unavail_snap.technical_price_basis = 'unavailable'
+    text_unavail = rule_ui.summary(unavail_snap)
+    assert '参考现价 1.200' in text_unavail
+    assert '现价 1.100' not in text_unavail
+    assert '部分评分' in text_unavail
+
+
+def test_chart_caption_marks_v2_fallback_and_partial_score():
+    fallback_snap = snapshot(rid=1, score=64)
+    fallback_snap.active_model_available = False
+    fallback_snap.scoring_model = 'v2_dd_15_10_v1'
+    fallback_snap.technical_price_basis = 'qfq_realtime'
+    caption_fb = rule_ui._chart_caption(fallback_snap, None)
+    assert 'V2降级·仅供诊断' in caption_fb
+    assert 'V2 降级评分' in caption_fb
+    assert 'v2_dd_15_10_v1' in caption_fb
+
+    partial_snap = snapshot(rid=1, score=32)
+    partial_snap.technical_price_basis = 'unavailable'
+    caption_pt = rule_ui._chart_caption(partial_snap, None)
+    assert '部分评分' in caption_pt

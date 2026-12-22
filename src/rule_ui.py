@@ -13,7 +13,12 @@ from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
-from .chart_renderer import build_chart_series_for_snapshot, render_opportunity_chart
+from .chart_renderer import (
+    build_chart_series_for_snapshot,
+    degraded_score_labels,
+    price_display_info,
+    render_opportunity_chart,
+)
 from .config import (
     CROWDING_LEVEL_LABELS,
     DATA_QUALITY_LABELS,
@@ -119,13 +124,12 @@ def summary(snapshot):
     risk = snapshot_risk_warning(snapshot)
     risk_line = f'{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n' if risk in HIGH_RISK_WARNING_LABELS else ''
     pos_parts = []
-    display_price = (
-        snapshot.spot_price
-        if snapshot.technical_price_basis == 'qfq_realtime' and snapshot.spot_price is not None
-        else snapshot.price
-    )
+    price_label, display_price, _ = price_display_info(snapshot)
     if display_price is not None:
-        pos_parts.append(f'现价 {display_price:.3f}')
+        if snapshot.technical_price_basis == 'qfq_history_close':
+            pos_parts.append(f'{price_label} {display_price:.3f}（{snapshot.technical_price_date or "暂无"}）')
+        else:
+            pos_parts.append(f'{price_label} {display_price:.3f}')
     if snapshot.ma200 is not None:
         dev_str = f' ({snapshot.ma200_deviation * 100:+.1f}%)' if snapshot.ma200_deviation is not None else ''
         pos_parts.append(f'MA200 {snapshot.ma200:.3f}{dev_str}')
@@ -287,11 +291,15 @@ async def _load_chart_history(context, pricing_code: str, now: datetime):
 
 def _chart_caption(snapshot: OpportunitySnapshot, trend_channel) -> str:
     level_label = OPPORTUNITY_LEVEL_LABELS.get(snapshot.level, snapshot.level or '暂无')
+    badge_tag, degraded_notice = degraded_score_labels(snapshot)
+    tag_suffix = f'（{html.escape(badge_tag)}）' if badge_tag else ''
     lines = [
         f'<b>{html.escape(str(snapshot.asset_name or snapshot.asset_code)[:80])} ({html.escape(snapshot.asset_code)})</b>'
-        f' · <b>{snapshot.total_score:.0f}/100</b>（{html.escape(level_label)}）',
-        html.escape(snapshot_one_line_summary(snapshot)),
+        f' · <b>{snapshot.total_score:.0f}/100</b>（{html.escape(level_label)}）{tag_suffix}',
     ]
+    if degraded_notice:
+        lines.append(f'⚠️ {html.escape(degraded_notice)}')
+    lines.append(html.escape(snapshot_one_line_summary(snapshot)))
     if trend_channel is not None:
         lines.append(
             f'对数趋势通道：Z={trend_channel.current_z:+.2f}σ（年化 {trend_channel.annualized_growth * 100:+.1f}%，仅作诊断参考）'
