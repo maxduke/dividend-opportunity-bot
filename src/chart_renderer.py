@@ -47,6 +47,7 @@ from .opportunity import (
     OpportunitySnapshot,
     _normalized_model,
     snapshot_dca_action,
+    snapshot_key_drivers,
     snapshot_risk_warning,
 )
 from .scoring_config import DRAWDOWN_CANDIDATE_MODELS
@@ -336,7 +337,7 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     if len(asset_title) > 28:
         asset_title = asset_title[:27] + "…"
     fig.text(
-        0.06, 0.932, asset_title,
+        0.06, 0.938, asset_title,
         fontproperties=_resolve_font_properties(size=14.5, weight="bold"),
         color=_TEXT_PRIMARY, va="center",
     )
@@ -348,8 +349,8 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     if len(sub_text) > 44:
         sub_text = sub_text[:43] + "…"
     fig.text(
-        0.06, 0.896, sub_text,
-        fontproperties=_resolve_font_properties(size=9.2),
+        0.06, 0.907, sub_text,
+        fontproperties=_resolve_font_properties(size=9.0),
         color=_TEXT_SECONDARY, va="center",
     )
 
@@ -357,6 +358,7 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     dca_text = snapshot_dca_action(snapshot)
     risk = snapshot_risk_warning(snapshot)
     badge_tag, degraded_notice = degraded_score_labels(snapshot)
+    drivers = None if degraded_notice else snapshot_key_drivers(snapshot)
     if degraded_notice:
         hint_text = degraded_notice
         hint_color = "#B45309"
@@ -370,10 +372,17 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
             hint_text += "  |  拥挤过热（已封顶）"
             hint_color = "#C2410C"
     fig.text(
-        0.06, 0.864, hint_text,
+        0.06, 0.879 if drivers else 0.868, hint_text,
         fontproperties=_resolve_font_properties(size=8.6 if degraded_notice else 9.0, weight="bold" if (risk or degraded_notice) else "normal"),
         color=hint_color, va="center",
     )
+    if drivers:
+        drivers_text = drivers if len(drivers) <= 68 else drivers[:67] + "…"
+        fig.text(
+            0.06, 0.850, drivers_text,
+            fontproperties=_resolve_font_properties(size=7.6),
+            color=_TEXT_PRIMARY, va="center",
+        )
 
     # Right: score badge + level pill (+ degraded tag when applicable)
     level_label = OPPORTUNITY_LEVEL_LABELS.get(snapshot.level, snapshot.level or "中性")
@@ -430,10 +439,10 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         ("RSI14", _fmt(snapshot.rsi14, 1)),
         ("拥挤度", _fmt(snapshot.crowding_ratio, 2, "x")),
     ]
-    strip_y = 0.806
+    strip_y = 0.802
     fig.lines.append(
         Line2D(
-            [0.055, 0.945], [0.846, 0.846],
+            [0.055, 0.945], [0.838, 0.838],
             transform=fig.transFigure, color=_BORDER, linewidth=0.8,
         )
     )
@@ -523,7 +532,7 @@ def _draw_trend_panel(
         last_y = float(y_prices[-1])
         ax.scatter([last_x], [last_y], s=28, color=_COLOR_PRICE, edgecolor="white", linewidth=0.8, zorder=6)
         span_days = max((trend_channel.end_date - trend_channel.start_date).days, 60)
-        ax.set_xlim(x_dates[0] - pd.Timedelta(days=int(span_days * 0.02)), last_x + pd.Timedelta(days=int(span_days * 0.14)))
+        ax.set_xlim(x_dates[0] - pd.Timedelta(days=int(span_days * 0.02)), last_x + pd.Timedelta(days=int(span_days * 0.16)))
         z_color = _COLOR_LOW if trend_channel.current_z <= -1.0 else (_COLOR_HIGH if trend_channel.current_z >= 1.0 else _TEXT_PRIMARY)
         ax.annotate(
             f"{last_y:.3f}\nZ={trend_channel.current_z:+.2f}σ",
@@ -554,10 +563,11 @@ def _draw_trend_panel(
             fontproperties=_resolve_font_properties(size=7.4),
             color=_TEXT_MUTED, ha="right", va="center",
         )
+        handles, _ = ax.get_legend_handles_labels()
         legend = ax.legend(
-            loc="upper left", ncol=6, frameon=False,
-            prop=_resolve_font_properties(size=7.0),
-            handlelength=1.4, columnspacing=0.8,
+            loc="upper left", ncol=max(1, len(handles)), frameon=False,
+            prop=_resolve_font_properties(size=6.8),
+            handlelength=1.1, handletextpad=0.35, columnspacing=0.65,
         )
         for text in legend.get_texts():
             text.set_color(_TEXT_SECONDARY)
@@ -769,6 +779,17 @@ def _draw_score_bars(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         fontproperties=_resolve_font_properties(size=11.0, weight="bold"),
         color=_TEXT_PRIMARY, va="center",
     )
+    tech_subtotal = (
+        float(snapshot.long_term_score or 0)
+        + float(snapshot.tactical_score or 0)
+        + float(snapshot.crowding_score or 0)
+    )
+    fig.text(
+        0.94, 0.217,
+        f"估值 {snapshot.valuation_score:.0f}/45 · 技术与拥挤 {tech_subtotal:.0f}/55",
+        fontproperties=_resolve_font_properties(size=8.4, weight="bold"),
+        color=_TEXT_SECONDARY, ha="right", va="center",
+    )
 
     pb_pts = score_pb(snapshot.pb, snapshot.pb_percentile)
     rsi_pts = score_rsi14(snapshot.rsi14)
@@ -791,10 +812,10 @@ def _draw_score_bars(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         if crowd_label:
             crowd_note += f" {crowd_label}"
 
-    rows: list[tuple[str, float, float, str, str]] = [
-        ("股息率", float(snapshot.dividend_yield_score or 0), 20.0, dy_note, _COLOR_ACCENT),
-        ("股债利差/比值", float(snapshot.spread_score or 0), 15.0, spread_note, _COLOR_ACCENT),
-        ("PB 估值", float(pb_pts), 10.0, pb_note, _COLOR_ACCENT),
+    rows: list[tuple[str, float, float, str, bool]] = [
+        ("股息率", float(snapshot.dividend_yield_score or 0), 20.0, dy_note, False),
+        ("股债利差/比值", float(snapshot.spread_score or 0), 15.0, spread_note, False),
+        ("PB 估值", float(pb_pts), 10.0, pb_note, False),
     ]
 
     cand_spec = DRAWDOWN_CANDIDATE_MODELS.get(_normalized_model(snapshot.scoring_model))
@@ -808,13 +829,13 @@ def _draw_score_bars(fig: Figure, snapshot: OpportunitySnapshot) -> None:
             None if snapshot.drawdown_percentile_252 is None else snapshot.drawdown_percentile_252 * 100,
             0, "%分位",
         )
-        rows.append(("MA200 位置", float(snapshot.ma200_score), float(cand_spec["ma200_weight"]), ma_note, _COLOR_MA200))
-        rows.append(("回撤分位", float(snapshot.drawdown_score), float(cand_spec["dd_weight"]), dd_note, _COLOR_MA200))
+        rows.append(("MA200 位置", float(snapshot.ma200_score), float(cand_spec["ma200_weight"]), ma_note, False))
+        rows.append(("回撤分位", float(snapshot.drawdown_score), float(cand_spec["dd_weight"]), dd_note, False))
     else:
-        rows.append(("MA200 位置", float(score_ma200(snapshot.ma200_deviation)), 25.0, ma_note, _COLOR_MA200))
+        rows.append(("MA200 位置", float(score_ma200(snapshot.ma200_deviation)), 25.0, ma_note, False))
 
-    rows.append(("RSI14 节奏", float(rsi_pts), 20.0, rsi_note, _COLOR_PRICE))
-    rows.append(("交易拥挤度", float(crowd_pts), 10.0, crowd_note, _COLOR_MA60))
+    rows.append(("RSI14 节奏", float(rsi_pts), 20.0, rsi_note, False))
+    rows.append(("交易拥挤度", float(crowd_pts), 10.0, crowd_note, snapshot.crowding_level == "OVERHEATED"))
 
     ax = fig.add_axes([0.21, 0.073, 0.50, 0.128])
     ax.set_facecolor(_BG_CARD)
@@ -823,12 +844,32 @@ def _draw_score_bars(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     ax.set_xlim(0, 1.0)
     ax.set_ylim(-0.5, n - 0.5)
 
-    for idx, (label, pts, maximum, detail, color) in enumerate(reversed(rows)):
+    for idx, (label, pts, maximum, detail, is_overheated) in enumerate(reversed(rows)):
         ratio = max(0.0, min(1.0, pts / maximum)) if maximum > 0 else 0.0
+        if detail == "暂无":
+            bar_color = _COLOR_BAR_BG
+            detail_color = _TEXT_MUTED
+            detail_weight = "normal"
+        elif is_overheated:
+            bar_color = _COLOR_HIGH
+            detail_color = _COLOR_HIGH
+            detail_weight = "bold"
+        elif ratio >= 0.65:
+            bar_color = "#15803D"
+            detail_color = _TEXT_PRIMARY
+            detail_weight = "normal"
+        elif ratio <= 0.30:
+            bar_color = "#F59E0B"
+            detail_color = _COLOR_PRICE
+            detail_weight = "bold"
+        else:
+            bar_color = _COLOR_ACCENT
+            detail_color = "#4B5563"
+            detail_weight = "normal"
         # Background track
         ax.barh(idx, 1.0, height=0.52, color=_COLOR_BAR_BG, edgecolor="none", zorder=1)
         if ratio > 0:
-            ax.barh(idx, ratio, height=0.52, color=color, alpha=0.88, edgecolor="none", zorder=2)
+            ax.barh(idx, ratio, height=0.52, color=bar_color, alpha=0.90, edgecolor="none", zorder=2)
 
         ax.text(
             -0.025, idx, label,
@@ -840,8 +881,8 @@ def _draw_score_bars(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         ax.text(
             1.025, idx, f"{score_text}   {detail}",
             transform=ax.get_yaxis_transform(),
-            fontproperties=_resolve_font_properties(size=7.6),
-            color=_TEXT_SECONDARY, ha="left", va="center",
+            fontproperties=_resolve_font_properties(size=7.6, weight=detail_weight),
+            color=detail_color, ha="left", va="center",
         )
 
 
