@@ -1441,6 +1441,16 @@ def test_compact_detail_deduplicates_and_shows_key_drivers():
     assert "D/P1 4.20%" in detail_diff and "D/P2 4.59%" in detail_diff
     assert "PE1：9.50 / PE2：10.92" in detail_diff
 
+    # One-sided missing DP2 must still display available DP1
+    snap.dividend_yield1 = 4.25
+    snap.dividend_yield2 = None
+    snap.dividend_yield_used = None
+    detail_one_side = format_opportunity_detail(snap)
+    assert "D/P1 4.25%" in detail_one_side and "D/P2 暂无" in detail_one_side
+    snap.dividend_yield1 = 4.59
+    snap.dividend_yield2 = 4.59
+    snap.dividend_yield_used = 4.59
+
     # Degraded technicals suppress key drivers
     snap.technical_price_basis = "unavailable"
     assert snapshot_key_drivers(snap) is None

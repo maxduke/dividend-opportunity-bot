@@ -1620,13 +1620,15 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     # Deduplicated dividend yield line
     dp1 = snapshot.dividend_yield1
     dp2 = snapshot.dividend_yield2
-    if dp1 is not None and dp2 is not None and abs(float(dp1) - float(dp2)) >= 1e-6:
+    both_missing = dp1 is None and dp2 is None
+    both_equal = dp1 is not None and dp2 is not None and abs(float(dp1) - float(dp2)) < 1e-6
+    if both_missing or both_equal:
+        dy_line = f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}（{CSI_DIVIDEND_YIELD_FIELD}）\n"
+    else:
         dy_line = (
             f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}"
             f"（{CSI_DIVIDEND_YIELD_FIELD}；D/P1 {f(dp1, 2, '%')} / D/P2 {f(dp2, 2, '%')}）\n"
         )
-    else:
-        dy_line = f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}（{CSI_DIVIDEND_YIELD_FIELD}）\n"
 
     # Deduplicated PE + PB line
     pe1 = snapshot.pe1
