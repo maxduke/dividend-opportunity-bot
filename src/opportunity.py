@@ -1496,6 +1496,65 @@ def snapshot_one_line_summary(snapshot: OpportunitySnapshot) -> str:
     return " · ".join(parts) if parts else "当前数据有限，请结合明细观察"
 
 
+def snapshot_key_drivers(snapshot: OpportunitySnapshot) -> Optional[str]:
+    """Summarize the main positive drivers and drags without altering scoring."""
+    if (
+        snapshot.scoring_mode == "NONE"
+        or snapshot.technical_price_basis == "unavailable"
+        or getattr(snapshot, "active_model_available", None) is False
+    ):
+        return None
+    strong: list[str] = []
+    drags: list[str] = []
+
+    if snapshot.dividend_yield_used is not None:
+        val_ratio = float(snapshot.valuation_score or 0) / 45.0
+        if val_ratio >= 0.60:
+            strong.append(f"估值偏优({snapshot.valuation_score:.0f}/45)")
+        elif val_ratio <= 0.30:
+            drags.append(f"估值偏贵({snapshot.valuation_score:.0f}/45)")
+
+    has_long_term_metric = snapshot.ma200_deviation is not None or (
+        snapshot.drawdown_score is not None and snapshot.active_model_available is True
+    )
+    if has_long_term_metric:
+        lt_ratio = float(snapshot.long_term_score or 0) / 25.0
+        if lt_ratio >= 0.60:
+            if snapshot.ma200_deviation is not None:
+                strong.append(f"长期低位(MA200 {snapshot.ma200_deviation * 100:+.1f}%)")
+            else:
+                strong.append(f"长期低位({snapshot.long_term_score:.0f}/25)")
+        elif lt_ratio <= 0.30:
+            if snapshot.ma200_deviation is not None:
+                drags.append(f"位置偏高(MA200 {snapshot.ma200_deviation * 100:+.1f}%)")
+            elif snapshot.position_52w is not None:
+                drags.append(f"位置偏高(52周 {snapshot.position_52w * 100:.0f}%)")
+            else:
+                drags.append(f"位置偏高({snapshot.long_term_score:.0f}/25)")
+
+    if snapshot.rsi14 is not None:
+        tac_ratio = float(snapshot.tactical_score or 0) / 20.0
+        if tac_ratio >= 0.60:
+            strong.append(f"短期偏超卖(RSI14 {snapshot.rsi14:.0f})")
+        elif tac_ratio <= 0.30:
+            rsi_tag = "短期偏强" if snapshot.rsi14 >= 65 else "RSI偏高"
+            drags.append(f"{rsi_tag}(RSI14 {snapshot.rsi14:.0f})")
+
+    crowd_ratio_pts = float(snapshot.crowding_score or 0) / 10.0
+    if crowd_ratio_pts >= 0.60 and snapshot.crowding_ratio is not None:
+        strong.append(f"筹码清爽({snapshot.crowding_ratio:.2f}x)")
+    elif crowd_ratio_pts <= 0.30 and snapshot.crowding_ratio is not None:
+        crowd_tag = "拥挤过热" if snapshot.crowding_level == "OVERHEATED" else "拥挤偏热"
+        drags.append(f"{crowd_tag}({snapshot.crowding_ratio:.2f}x)")
+
+    segments: list[str] = []
+    if strong:
+        segments.append(f"看点：{'、'.join(strong)}")
+    if drags:
+        segments.append(f"拖累：{'、'.join(drags)}")
+    return " ｜ ".join(segments) if segments else None
+
+
 def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optional[str] = None) -> str:
     icon = level_icon(snapshot.level)
     safe_asset = html.escape(snapshot.asset_name)
@@ -1504,8 +1563,6 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     def f(value, digits=2, suffix=""):
         return "暂无" if value is None else f"{float(value):.{digits}f}{suffix}"
 
-    percentile = "暂无" if snapshot.dividend_yield_percentile is None else f"{snapshot.dividend_yield_percentile * 100:.0f}%"
-    spread_percentile = "暂无" if snapshot.spread_percentile is None else f"{snapshot.spread_percentile * 100:.0f}%"
     notes = "\n".join(f"- {html.escape(note)}" for note in snapshot.data_notes) or "- 无"
     trigger = {
         "threshold-crossing": "分数跨过该规则告警阈值",
@@ -1513,10 +1570,8 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     }.get(alert_reason or "")
     trigger_line = f"触发原因：<b>{trigger}</b>\n\n" if trigger else ""
     partial_warning = (
-        "⚠️ <b>部分评分</b>\n\n"
-        "复权技术历史数据不可用。\n"
-        "本次结果不包含 MA200 / RSI14 / 拥挤度。\n"
-        "请勿将其理解为完整的 0–100 红利机会评分。\n\n"
+        "⚠️ <b>部分评分</b>\n"
+        "复权技术历史数据不可用，本次结果不包含 MA200 / RSI14 / 拥挤度，请勿理解为完整评分。\n\n"
         if snapshot.technical_price_basis == "unavailable"
         else ""
     )
@@ -1529,31 +1584,13 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"当前价：{f(snapshot.spot_price if snapshot.spot_price is not None else snapshot.price, 3)}\n"
         if snapshot.technical_price_basis == "qfq_realtime"
         else (
-            f"现价：{f(snapshot.spot_price, 3)}\n"
-            f"技术价：{f(snapshot.price, 3)}\n"
-            f"技术日期：{html.escape(snapshot.technical_price_date or '暂无')}\n"
-            f"价格基准：{html.escape(_display_label(TECHNICAL_BASIS_LABELS, snapshot.technical_price_basis))}\n"
+            f"现价：{f(snapshot.spot_price, 3)} · 技术价：{f(snapshot.price, 3)}"
+            f" · 技术日期：{html.escape(snapshot.technical_price_date or '暂无')}\n"
         )
     )
     proxy_line = (
         f"行情代理：<code>{html.escape(snapshot.pricing_asset_code)}</code>\n"
         if snapshot.pricing_asset_code and snapshot.pricing_asset_code != snapshot.asset_code
-        else ""
-    )
-    pb_line = f"PB：{f(snapshot.pb, 2)}\n" if snapshot.pb is not None else ""
-    pe_pct_line = (
-        f"PE 分位：{snapshot.pe_percentile * 100:.0f}%\n"
-        if snapshot.pe_percentile is not None
-        else ""
-    )
-    pb_pct_line = (
-        f"PB 分位：{snapshot.pb_percentile * 100:.0f}%\n"
-        if snapshot.pb_percentile is not None
-        else ""
-    )
-    ratio_line = (
-        f"股息率/国债比值：{f(snapshot.dividend_bond_ratio, 2, 'x')}\n"
-        if snapshot.dividend_bond_ratio is not None
         else ""
     )
     delta_line = (
@@ -1562,21 +1599,71 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         else ""
     )
 
+    # Deduplicated dividend yield line
+    dp1 = snapshot.dividend_yield1
+    dp2 = snapshot.dividend_yield2
+    if dp1 is not None and dp2 is not None and abs(float(dp1) - float(dp2)) >= 1e-6:
+        dy_line = (
+            f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}"
+            f"（{CSI_DIVIDEND_YIELD_FIELD}；D/P1 {f(dp1, 2, '%')} / D/P2 {f(dp2, 2, '%')}）\n"
+        )
+    else:
+        dy_line = f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}（{CSI_DIVIDEND_YIELD_FIELD}）\n"
+
+    # Deduplicated PE + PB line
+    pe1 = snapshot.pe1
+    pe2 = snapshot.pe2
+    if pe1 is not None and pe2 is not None and abs(float(pe1) - float(pe2)) >= 1e-6:
+        pe_part = f"PE1：{f(pe1, 2)} / PE2：{f(pe2, 2)}"
+    else:
+        pe_val = pe2 if pe2 is not None else pe1
+        pe_part = f"PE：{f(pe_val, 2)}"
+    pe_pb_line = f"{pe_part} · PB：{f(snapshot.pb, 2)}\n" if snapshot.pb is not None else f"{pe_part}\n"
+
+    mode_label = _display_label(SCORING_MODE_LABELS, snapshot.scoring_mode)
+    if snapshot.dividend_yield_percentile is None and snapshot.spread_percentile is None:
+        percentile_lines = f"历史分位：暂无（<code>{html.escape(mode_label)}</code>）\n"
+    else:
+        dy_pct = "暂无" if snapshot.dividend_yield_percentile is None else f"{snapshot.dividend_yield_percentile * 100:.0f}%"
+        sp_pct = "暂无" if snapshot.spread_percentile is None else f"{snapshot.spread_percentile * 100:.0f}%"
+        pct_parts = [f"股息率 {dy_pct}", f"利差 {sp_pct}"]
+        if snapshot.pe_percentile is not None:
+            pct_parts.append(f"PE {snapshot.pe_percentile * 100:.0f}%")
+        if snapshot.pb_percentile is not None:
+            pct_parts.append(f"PB {snapshot.pb_percentile * 100:.0f}%")
+        percentile_lines = (
+            f"分位：{' · '.join(pct_parts)}\n"
+            f"评分模式：<code>{html.escape(mode_label)}</code>\n"
+        )
+
+    bond_line = (
+        f"国债10Y：{f(snapshot.cn10y, 2, '%')}（{html.escape(snapshot.cn10y_source or '暂无')}）"
+        f" · 利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}\n"
+    )
+    if snapshot.dividend_bond_ratio is not None:
+        bond_line = (
+            f"国债10Y：{f(snapshot.cn10y, 2, '%')}（{html.escape(snapshot.cn10y_source or '暂无')}）"
+            f" · 股息率/国债比值：{f(snapshot.dividend_bond_ratio, 2, 'x')}\n"
+            f"股息率—国债利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}\n"
+        )
+
+    ma_line = (
+        f"MA200：{f(snapshot.ma200, 3)}"
+        f"（偏离 {f(None if snapshot.ma200_deviation is None else snapshot.ma200_deviation * 100, 2, '%')}）\n"
+    )
+
     pb_score = score_pb(snapshot.pb, snapshot.pb_percentile)
     rs_line = (
         f"相对沪深300（60日）：{snapshot.relative_strength_60d * 100:+.2f}%\n"
         if snapshot.relative_strength_60d is not None
         else ""
     )
-    crowding_section = (
-        f"🌊 <b>拥挤风控</b> {snapshot.crowding_score:.0f} / 10\n\n"
-        + (
-            f"交易拥挤度（20/120量比）：{f(snapshot.crowding_ratio, 2, 'x')}（{html.escape(_display_label(CROWDING_LEVEL_LABELS, snapshot.crowding_level))}）\n"
-            if snapshot.crowding_ratio is not None
-            else "交易拥挤度（20/120量比）：暂无\n"
-        )
-        + f"{rs_line}\n"
+    crowding_line = (
+        f"交易拥挤度（20/120量比）：{f(snapshot.crowding_ratio, 2, 'x')}（{html.escape(_display_label(CROWDING_LEVEL_LABELS, snapshot.crowding_level))}）\n"
+        if snapshot.crowding_ratio is not None
+        else "交易拥挤度（20/120量比）：暂无\n"
     )
+
     cand_spec = DRAWDOWN_CANDIDATE_MODELS.get(_normalized_model(snapshot.scoring_model))
     if (
         cand_spec is not None
@@ -1584,33 +1671,34 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         and snapshot.drawdown_score is not None
         and getattr(snapshot, "active_model_available", None) is not False
     ):
-        long_term_breakdown = (
-            f"MA200：{snapshot.ma200_score:.1f} / {cand_spec['ma200_weight']:g}\n"
-            f"回撤分位：{snapshot.drawdown_score:.1f} / {cand_spec['dd_weight']:g}\n"
+        breakdown = (
+            f"🧮 <b>评分明细</b>\n"
+            f"股息率：{snapshot.dividend_yield_score:.0f} / 20 ｜ 利差/比值：{snapshot.spread_score:.0f} / 15\n"
+            f"PB 估值：{pb_score:.0f} / 10 ｜ RSI14：{score_rsi14(snapshot.rsi14):.0f} / 20\n"
+            f"MA200：{snapshot.ma200_score:.1f} / {cand_spec['ma200_weight']:g} ｜ 回撤分位：{snapshot.drawdown_score:.1f} / {cand_spec['dd_weight']:g}\n"
+            f"交易拥挤度：{score_crowding(snapshot.crowding_ratio):.0f} / 10\n\n"
         )
     else:
-        long_term_breakdown = f"MA200：{score_ma200(snapshot.ma200_deviation):.0f} / 25\n"
-    breakdown = (
-        f"🧮 <b>评分明细</b>\n"
-        f"股息率：{snapshot.dividend_yield_score:.0f} / 20\n"
-        f"利差/比值：{snapshot.spread_score:.0f} / 15\n"
-        f"PB 估值：{pb_score:.0f} / 10\n"
-        f"{long_term_breakdown}"
-        f"RSI14：{score_rsi14(snapshot.rsi14):.0f} / 20\n"
-        f"交易拥挤度：{score_crowding(snapshot.crowding_ratio):.0f} / 10\n\n"
-    )
+        breakdown = (
+            f"🧮 <b>评分明细</b>\n"
+            f"股息率：{snapshot.dividend_yield_score:.0f} / 20 ｜ 利差/比值：{snapshot.spread_score:.0f} / 15\n"
+            f"PB 估值：{pb_score:.0f} / 10 ｜ MA200：{score_ma200(snapshot.ma200_deviation):.0f} / 25\n"
+            f"RSI14：{score_rsi14(snapshot.rsi14):.0f} / 20 ｜ 交易拥挤度：{score_crowding(snapshot.crowding_ratio):.0f} / 10\n\n"
+        )
 
     if snapshot.valuation_source in (None, "", "csindex"):
-        valuation_date_line = f"中证估值：{html.escape(snapshot.valuation_date or '暂无')}\n"
+        valuation_date_part = f"中证估值：{html.escape(snapshot.valuation_date or '暂无')}"
     else:
         source_label = _display_label(VALUATION_SOURCE_LABELS, snapshot.valuation_source)
-        valuation_date_line = (
-            f"指数估值：{html.escape(snapshot.valuation_date or '暂无')}（{html.escape(source_label)}）\n"
+        valuation_date_part = (
+            f"指数估值：{html.escape(snapshot.valuation_date or '暂无')}（{html.escape(source_label)}）"
         )
     risk = snapshot_risk_warning(snapshot)
     risk_line = f"{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n" if risk in HIGH_RISK_WARNING_LABELS else ""
     dca_line = f"参考定投：{html.escape(snapshot_dca_action(snapshot))}\n"
     conclusion_line = f"结论：{html.escape(snapshot_one_line_summary(snapshot))}\n"
+    drivers = snapshot_key_drivers(snapshot)
+    drivers_line = f"重点：{html.escape(drivers)}\n" if drivers else ""
 
     dy_range_line = (
         f"股息率区间（近{VALUATION_PERCENTILE_LOOKBACK_YEARS}年）："
@@ -1653,9 +1741,9 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     drawdown_section = _format_drawdown_diagnostic_section(snapshot)
     return (
         f"{icon} <b>红利机会 · {html.escape(_display_label(OPPORTUNITY_LEVEL_LABELS, snapshot.level))}</b>\n"
-        f"评分：<b>{snapshot.total_score:.0f} / 100</b>\n"
-        f"{dca_line}"
+        f"评分：<b>{snapshot.total_score:.0f} / 100</b> · {dca_line}"
         f"{conclusion_line}"
+        f"{drivers_line}"
         f"{risk_line}"
         f"{delta_line}\n"
         f"{partial_warning}"
@@ -1663,42 +1751,28 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"{safe_asset} (<code>{html.escape(snapshot.asset_code)}</code>)\n"
         f"{proxy_line}"
         f"估值基准：{safe_benchmark} (<code>{html.escape(snapshot.benchmark_code)}</code>)\n\n"
-        f"📊 <b>估值</b> {snapshot.valuation_score:.0f} / 45\n\n"
-        f"股息率\n"
-        f"D/P1：{f(snapshot.dividend_yield1, 2, '%')}\n"
-        f"D/P2：{f(snapshot.dividend_yield2, 2, '%')}（使用：{CSI_DIVIDEND_YIELD_FIELD}）\n\n"
-        f"PE1：{f(snapshot.pe1, 2)}\n"
-        f"PE2：{f(snapshot.pe2, 2)}\n"
-        f"{pb_line}\n"
-        f"历史分位：{percentile}\n"
+        f"📊 <b>估值</b> {snapshot.valuation_score:.0f} / 45\n"
+        f"{dy_line}"
+        f"{pe_pb_line}"
+        f"{bond_line}"
+        f"{percentile_lines}"
         f"{dy_range_line}"
-        f"利差分位：{spread_percentile}\n"
-        f"{spread_range_line}"
-        f"{pe_pct_line}"
-        f"{pb_pct_line}"
-        f"评分模式：<code>{html.escape(_display_label(SCORING_MODE_LABELS, snapshot.scoring_mode))}</code>\n\n"
-        f"中国十年期国债：{f(snapshot.cn10y, 2, '%')}"
-        f"（{html.escape(snapshot.cn10y_source or '暂无')}）\n"
-        f"股息率—国债利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}\n"
-        f"{ratio_line}\n"
-        f"📉 <b>长期</b> {snapshot.long_term_score:.0f} / 25\n\n"
+        f"{spread_range_line}\n"
+        f"📉 <b>长期</b> {snapshot.long_term_score:.0f} / 25\n"
         f"{price_lines}"
-        f"MA200：{f(snapshot.ma200, 3)}\n"
-        f"偏离度：{f(None if snapshot.ma200_deviation is None else snapshot.ma200_deviation * 100, 2, '%')}\n"
+        f"{ma_line}"
         f"{position_52w_line}"
         f"{ref_prices_line}\n"
-        f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / 20\n\n"
-        f"RSI14：{f(snapshot.rsi14, 2)}\n\n"
-        f"{crowding_section}"
+        f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / 20 · 🌊 <b>拥挤风控</b> {snapshot.crowding_score:.0f} / 10\n"
+        f"RSI14：{f(snapshot.rsi14, 2)}\n"
+        f"{crowding_line}"
+        f"{rs_line}\n"
         f"{drawdown_section}"
         f"{breakdown}"
-        f"总分：<b>{snapshot.total_score:.0f} / 100</b>\n\n"
         f"📅 <b>数据日期</b>\n"
-        f"技术价格：{html.escape(snapshot.technical_price_date or '暂无')}\n"
+        f"技术价格：{html.escape(snapshot.technical_price_date or '暂无')} · "
         f"价格基准：<code>{html.escape(_display_label(TECHNICAL_BASIS_LABELS, snapshot.technical_price_basis))}</code>\n"
-        f"{valuation_date_line}"
-        f"中国十年期国债：{html.escape(snapshot.cn10y_date or '暂无')}\n"
-        f"数据来源：{html.escape(snapshot.cn10y_source or '暂无')}\n\n"
+        f"{valuation_date_part} · 中国十年期国债：{html.escape(snapshot.cn10y_date or '暂无')}（{html.escape(snapshot.cn10y_source or '暂无')}）\n"
         f"数据质量：<code>{html.escape(_display_label(DATA_QUALITY_LABELS, snapshot.data_quality))}</code>\n"
         f"备注：\n{notes}"
     )

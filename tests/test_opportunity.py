@@ -1382,3 +1382,80 @@ def test_detail_shows_52w_position_reference_prices_and_valuation_ranges():
 
     snap.ma200_deviation = 0.08
     assert "+10%警戒 1.701" in format_opportunity_detail(snap)
+
+
+def test_compact_detail_deduplicates_and_shows_key_drivers():
+    from src.opportunity import snapshot_key_drivers
+
+    snap = _snapshot(46, "WATCH")
+    snap.asset_code = "008163"
+    snap.asset_name = "南方标普红利低波50ETF联接A"
+    snap.pricing_asset_code = "515450"
+    snap.benchmark_code = "SPCLLHCP"
+    snap.benchmark_name = "标普中国A股大盘红利低波50"
+    snap.dividend_yield1 = 4.59
+    snap.dividend_yield2 = 4.59
+    snap.dividend_yield_used = 4.59
+    snap.pe1 = 10.92
+    snap.pe2 = 10.92
+    snap.pb = 0.90
+    snap.cn10y = 1.51
+    snap.cn10y_source = "chinabond"
+    snap.dividend_bond_spread = 3.08
+    snap.dividend_bond_ratio = 3.03
+    snap.valuation_score = 39.0
+    snap.dividend_yield_score = 16.0
+    snap.spread_score = 15.0
+    snap.long_term_score = 3.0
+    snap.tactical_score = 4.0
+    snap.crowding_score = 0.0
+    snap.ma200 = 1.395
+    snap.ma200_deviation = 0.0865
+    snap.rsi14 = 55.89
+    snap.crowding_ratio = 1.59
+    snap.crowding_level = "ELEVATED"
+    snap.scoring_mode = "ABSOLUTE_FALLBACK"
+    snap.technical_price_basis = "qfq_history_close"
+
+    drivers = snapshot_key_drivers(snap)
+    assert drivers is not None
+    assert "看点：估值偏优(39/45)" in drivers
+    assert "拖累：" in drivers and "位置偏高(MA200 +8.6%)" in drivers and "拥挤偏热(1.59x)" in drivers
+
+    detail = format_opportunity_detail(snap)
+    assert f"重点：{drivers}" in detail
+    assert "D/P1" not in detail and "D/P2" not in detail
+    assert "PE1" not in detail and "PE2" not in detail
+    assert "PE：10.92 · PB：0.90" in detail
+    assert "股息率：16 / 20 ｜ 利差/比值：15 / 15" in detail
+    assert "历史分位：暂无（<code>绝对值回退</code>）" in detail
+    assert "总分：<b>46 / 100</b>" not in detail
+
+    # Different DP1/DP2 or PE1/PE2 are still displayed cleanly
+    snap.dividend_yield1 = 4.20
+    snap.pe1 = 9.50
+    detail_diff = format_opportunity_detail(snap)
+    assert "D/P1 4.20%" in detail_diff and "D/P2 4.59%" in detail_diff
+    assert "PE1：9.50 / PE2：10.92" in detail_diff
+
+    # Degraded technicals suppress key drivers
+    snap.technical_price_basis = "unavailable"
+    assert snapshot_key_drivers(snap) is None
+
+    # Degraded V2 fallback suppresses key drivers
+    snap.technical_price_basis = "qfq_history_close"
+    snap.active_model_available = False
+    assert snapshot_key_drivers(snap) is None
+
+    # Missing MA200/RSI14 (e.g. newly listed ETF) must not emit false drags
+    snap.active_model_available = True
+    snap.ma200_deviation = None
+    snap.rsi14 = None
+    snap.long_term_score = 0.0
+    snap.tactical_score = 0.0
+    snap.drawdown_score = None
+    drivers_new = snapshot_key_drivers(snap)
+    assert drivers_new is not None
+    assert "位置偏高" not in drivers_new
+    assert "RSI偏高" not in drivers_new and "战术偏强" not in drivers_new
+    assert "估值偏优(39/45)" in drivers_new

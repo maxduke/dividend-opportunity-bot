@@ -347,3 +347,50 @@ def test_render_full_trend_channel_chart_uses_matching_anchors():
     series, channel = build_chart_series_for_snapshot(snap, df)
     assert series is not None and channel is not None
     _assert_valid_png(render_opportunity_chart(snap, series, trend_channel=channel))
+
+
+def test_trend_legend_single_row_and_score_bar_subtotals():
+    from matplotlib.figure import Figure
+    from src.chart_renderer import _draw_header, _draw_score_bars, _draw_trend_panel
+
+    df = _make_hist_df(800)
+    closes = df["收盘"]
+    # Add volatility spikes so both >+2σ and <-2σ legend entries appear
+    df_vol = df.copy()
+    df_vol.iloc[100, 0] = df_vol.iloc[100, 0] * 1.45
+    df_vol.iloc[300, 0] = df_vol.iloc[300, 0] * 0.65
+    closes = df_vol["收盘"]
+    snap = _make_snapshot(
+        price=float(closes.iloc[-1]),
+        spot_price=float(closes.iloc[-1]),
+        ma200=float(closes.iloc[-200:].mean()),
+        ma60=float(closes.iloc[-60:].mean()),
+        high_52w=float(closes.iloc[-252:].max()),
+        low_52w=float(closes.iloc[-252:].min()),
+        valuation_score=39.0,
+        dividend_yield_score=16.0,
+        spread_score=15.0,
+        long_term_score=3.0,
+        tactical_score=4.0,
+        crowding_score=0.0,
+        crowding_ratio=1.59,
+        crowding_level="ELEVATED",
+        ma200_deviation=0.0865,
+        snapshot_at=f"{df_vol.index[-1].date().isoformat()}T14:50:00+08:00",
+        technical_price_date=df_vol.index[-1].date().isoformat(),
+    )
+    series, channel = build_chart_series_for_snapshot(snap, df_vol)
+    assert series is not None and channel is not None
+
+    fig = Figure(figsize=(7.6, 9.8), dpi=150)
+    _draw_header(fig, snap)
+    _draw_trend_panel(fig, snap, series, channel)
+    _draw_score_bars(fig, snap)
+    legend = fig.axes[0].get_legend()
+    handles, _ = fig.axes[0].get_legend_handles_labels()
+    assert legend is not None and len(handles) >= 6
+    assert legend._ncols == len(handles)
+    all_text = " ".join(t.get_text() for t in fig.texts)
+    assert "估值 39/45 · 技术与拥挤 7/55" in all_text
+    assert "看点：估值偏优(39/45)" in all_text
+    fig.clear()
