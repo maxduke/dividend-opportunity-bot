@@ -623,3 +623,36 @@ def test_chart_caption_marks_v2_fallback_and_partial_score():
     partial_snap.technical_price_basis = 'unavailable'
     caption_pt = rule_ui._chart_caption(partial_snap, None)
     assert '部分评分' in caption_pt
+
+
+def test_rule_page_has_chart_button_and_summary_shows_key_drivers(rules_db, monkeypatch):
+    text, markup = rule_ui.rule_page(9)
+    assert '1/2' in text
+    assert markup.inline_keyboard[0][0].callback_data == 'op:9:check:1'
+    assert markup.inline_keyboard[0][1].callback_data == 'op:9:rulechart:1'
+    assert markup.inline_keyboard[0][1].text == '查看图表'
+    assert markup.inline_keyboard[-1][0].callback_data == 'op:9:page:1'
+
+    run_chart = AsyncMock()
+    monkeypatch.setattr(rule_ui, 'run_chart_for_rule', run_chart)
+    rules_db.execute(
+        "UPDATE opportunity_rules SET last_monitor_score=51, last_monitor_level='WATCH' WHERE id=1"
+    )
+    rules_db.commit()
+    asyncio.run(rule_ui.rule_callback(callback('op:9:rulechart:1'), SimpleNamespace()))
+    run_chart.assert_awaited_once()
+    assert run_chart.await_args.args[3]['id'] == 1
+    assert rule_ui.owned_rule(9, 1)['last_monitor_score'] == 51
+
+    s = snapshot(rid=1, score=47)
+    s.scoring_mode = 'ABSOLUTE_FALLBACK'
+    s.technical_price_basis = 'qfq_history_close'
+    s.dividend_yield_used = 4.77
+    s.valuation_score = 31.0
+    s.long_term_score = 7.0
+    s.tactical_score = 4.0
+    s.ma200_deviation = 0.0215
+    s.rsi14 = 57.1
+    summary_text = rule_ui.summary(s)
+    assert '重点：看点：估值偏优(31/45)' in summary_text
+    assert '拖累：贴近均线(MA200 +2.1%)、RSI14 57(中性)' in summary_text

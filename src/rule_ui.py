@@ -40,7 +40,7 @@ from .user_tasks import task_manager
 from .opportunity import (
     OpportunitySnapshot, evaluate_opportunity, format_opportunity_chunks,
     record_rule_evaluation, save_opportunity_snapshot, snapshot_dca_action,
-    snapshot_one_line_summary, snapshot_risk_warning,
+    snapshot_key_drivers, snapshot_one_line_summary, snapshot_risk_warning,
 )
 from .presets import resolve_pricing_asset_code
 
@@ -86,8 +86,10 @@ def rule_page(user_id, page=0):
     rid = rule['id']
     rows = [
         [button('查询摘要', user_id, 'check', rid),
-         button('暂停' if rule['is_active'] else '恢复', user_id, 'off' if rule['is_active'] else 'on', rid)],
-        [button('修改阈值', user_id, 'threshold', rid), button('删除', user_id, 'delete', rid)],
+         button('查看图表', user_id, 'rulechart', rid)],
+        [button('暂停' if rule['is_active'] else '恢复', user_id, 'off' if rule['is_active'] else 'on', rid),
+         button('修改阈值', user_id, 'threshold', rid),
+         button('删除', user_id, 'delete', rid)],
     ]
     nav = []
     if page:
@@ -123,6 +125,8 @@ def summary(snapshot):
     )
     risk = snapshot_risk_warning(snapshot)
     risk_line = f'{html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n' if risk in HIGH_RISK_WARNING_LABELS else ''
+    drivers = snapshot_key_drivers(snapshot)
+    drivers_line = f'重点：{html.escape(drivers)}\n' if drivers else ''
     pos_parts = []
     price_label, display_price, _ = price_display_info(snapshot)
     if display_price is not None:
@@ -142,6 +146,7 @@ def summary(snapshot):
         f'规则 {snapshot.rule_id} · 估值基准：{html.escape(snapshot.benchmark_name[:120])} ({snapshot.benchmark_code})\n'
         f'评分：<b>{snapshot.total_score:.0f}/100</b> · {label(OPPORTUNITY_LEVEL_LABELS, snapshot.level)}\n'
         f'参考定投：{html.escape(snapshot_dca_action(snapshot))}\n'
+        f'{drivers_line}'
         f'{risk_line}'
         f'{delta_line}'
         f'{position_line}'
@@ -435,6 +440,8 @@ async def rule_callback(update, context):
             return
         if action == 'check':
             await run_query(query.message, context, user_id, [rule])
+        elif action == 'rulechart':
+            await run_chart_for_rule(query.message, context, user_id, rule)
         elif action in {'on', 'off'}:
             from .handlers import set_rule_active, start_resume
             if action == 'on' and not rule['is_active']:

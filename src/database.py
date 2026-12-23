@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from .config import ADMIN_USER_ID, DB_FILE
+from .presets import ASSET_PRESETS
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +254,7 @@ def db_init():
             ''')
             _ensure_opportunity_snapshot_schema(cursor)
             _ensure_opportunity_rule_schema(cursor)
+            _backfill_preset_rule_names(cursor)
             _ensure_benchmark_valuation_schema(cursor)
             if ADMIN_USER_ID:
                 cursor.execute('INSERT OR IGNORE INTO whitelist (user_id) VALUES (?)', (ADMIN_USER_ID,))
@@ -352,6 +354,51 @@ def _ensure_opportunity_rule_schema(cursor: sqlite3.Cursor):
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_feature_version TEXT")
     if "last_monitor_methodology_version" not in existing:
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_methodology_version TEXT")
+
+
+def _backfill_preset_rule_names(cursor: sqlite3.Cursor):
+    """Replace placeholder asset/benchmark names with verified preset display names."""
+    cursor.execute("PRAGMA table_info(opportunity_rules)")
+    existing = {row[1] for row in cursor.fetchall()}
+    required = {"id", "asset_code", "asset_name", "benchmark_code", "benchmark_name"}
+    if not required.issubset(existing):
+        return
+    rows = cursor.execute(
+        "SELECT id, asset_code, asset_name, benchmark_code, benchmark_name FROM opportunity_rules"
+    ).fetchall()
+    for row in rows:
+        rule_id, asset_code, asset_name, benchmark_code, benchmark_name = row
+        preset = ASSET_PRESETS.get(str(asset_code).strip())
+        if preset is None:
+            continue
+        asset_text = str(asset_name or "").strip()
+        is_placeholder_asset = (
+            not asset_text
+            or asset_text == str(asset_code).strip()
+            or asset_text.lower().startswith("asset_")
+            or asset_text.startswith("资产_")
+        )
+        new_asset_name = preset.display_name if is_placeholder_asset else asset_name
+
+        bench_text = str(benchmark_name or "").strip()
+        is_placeholder_bench = (
+            str(benchmark_code).strip().upper() == preset.benchmark_code.upper()
+            and (not bench_text or bench_text.upper() == str(benchmark_code).strip().upper())
+        )
+        new_bench_name = preset.benchmark_name if is_placeholder_bench else benchmark_name
+
+        if new_asset_name != asset_name or new_bench_name != benchmark_name:
+            cursor.execute(
+                "UPDATE opportunity_rules SET asset_name = ?, benchmark_name = ? WHERE id = ?",
+                (new_asset_name, new_bench_name, rule_id),
+            )
+            logger.info(
+                "已自动补全预设规则名称 id=%s code=%s: %r -> %r",
+                rule_id,
+                asset_code,
+                asset_name,
+                new_asset_name,
+            )
 
 
 def _ensure_benchmark_valuation_schema(cursor: sqlite3.Cursor):
