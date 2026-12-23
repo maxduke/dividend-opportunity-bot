@@ -371,12 +371,13 @@ def _backfill_preset_rule_names(cursor: sqlite3.Cursor):
         preset = ASSET_PRESETS.get(str(asset_code).strip())
         if preset is None:
             continue
+        code = str(asset_code).strip()
         asset_text = str(asset_name or "").strip()
         is_placeholder_asset = (
             not asset_text
-            or asset_text == str(asset_code).strip()
-            or asset_text.lower().startswith("asset_")
-            or asset_text.startswith("资产_")
+            or asset_text == code
+            or asset_text.lower() == f"asset_{code.lower()}"
+            or asset_text == f"资产_{code}"
         )
         new_asset_name = preset.display_name if is_placeholder_asset else asset_name
 

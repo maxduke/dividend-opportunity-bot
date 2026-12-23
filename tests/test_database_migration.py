@@ -395,7 +395,9 @@ def test_db_init_backfills_placeholder_preset_rule_names_safely(monkeypatch, tmp
             (2, '515180', '资产_515180', '000922', NULL, 2, 48.0, '2026-01-01', '2026-01-01'),
             (3, '515180', '515180', '000922', '中证红利', 1, 45.0, '2026-01-01', '2026-01-01'),
             (4, '515180', NULL, '000922', '', 0, NULL, '2026-01-01', '2026-01-01'),
-            (5, '515180', '我的自定义红利', '000922', '自定义基准', 7, 66.0, '2026-01-01', '2026-01-01')"""
+            (5, '515180', '我的自定义红利', '000922', '自定义基准', 7, 66.0, '2026-01-01', '2026-01-01'),
+            (6, '515180', '资产_养老组合', '000922', '自定义基准', 4, 58.0, '2026-01-01', '2026-01-01'),
+            (7, '515180', 'Asset_Core', '000922', '自定义基准', 5, 60.0, '2026-01-01', '2026-01-01')"""
     )
 
     database.db_init()
@@ -410,4 +412,6 @@ def test_db_init_backfills_placeholder_preset_rule_names_safely(monkeypatch, tmp
     assert rows[5]["asset_name"] == "我的自定义红利"
     assert rows[5]["benchmark_name"] == "自定义基准"
     assert (rows[5]["revision"], rows[5]["last_monitor_score"]) == (7, 66.0)
+    assert rows[6]["asset_name"] == "资产_养老组合"
+    assert rows[7]["asset_name"] == "Asset_Core"
     _close_database(database)
