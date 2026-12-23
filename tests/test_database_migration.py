@@ -377,3 +377,41 @@ def test_snapshot_schema_migration_adds_diagnostic_columns(monkeypatch, tmp_path
     ):
         assert expected in cols
     _close_database(database)
+
+
+def test_db_init_backfills_placeholder_preset_rule_names_safely(monkeypatch, tmp_path):
+    from src import database
+
+    _close_database(database)
+    db_file = tmp_path / "names.db"
+    monkeypatch.setattr(database, "DB_FILE", str(db_file))
+    database.db_init()
+    database.db_execute(
+        """INSERT INTO opportunity_rules (
+            user_id, asset_code, asset_name, benchmark_code, benchmark_name,
+            revision, last_monitor_score, created_at, updated_at
+        ) VALUES
+            (1, '515180', 'Asset_515180', '000922', '000922', 3, 52.0, '2026-01-01', '2026-01-01'),
+            (2, '515180', '资产_515180', '000922', NULL, 2, 48.0, '2026-01-01', '2026-01-01'),
+            (3, '515180', '515180', '000922', '中证红利', 1, 45.0, '2026-01-01', '2026-01-01'),
+            (4, '515180', NULL, '000922', '', 0, NULL, '2026-01-01', '2026-01-01'),
+            (5, '515180', '我的自定义红利', '000922', '自定义基准', 7, 66.0, '2026-01-01', '2026-01-01'),
+            (6, '515180', '资产_养老组合', '000922', '自定义基准', 4, 58.0, '2026-01-01', '2026-01-01'),
+            (7, '515180', 'Asset_Core', '000922', '自定义基准', 5, 60.0, '2026-01-01', '2026-01-01')"""
+    )
+
+    database.db_init()
+    rows = {
+        r["user_id"]: dict(r)
+        for r in database.db_execute("SELECT * FROM opportunity_rules ORDER BY user_id", fetchall=True)
+    }
+    for uid in (1, 2, 3, 4):
+        assert rows[uid]["asset_name"] == "易方达中证红利ETF"
+        assert rows[uid]["benchmark_name"] == "中证红利"
+    assert (rows[1]["revision"], rows[1]["last_monitor_score"]) == (3, 52.0)
+    assert rows[5]["asset_name"] == "我的自定义红利"
+    assert rows[5]["benchmark_name"] == "自定义基准"
+    assert (rows[5]["revision"], rows[5]["last_monitor_score"]) == (7, 66.0)
+    assert rows[6]["asset_name"] == "资产_养老组合"
+    assert rows[7]["asset_name"] == "Asset_Core"
+    _close_database(database)

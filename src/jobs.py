@@ -55,7 +55,7 @@ from .market import (
     is_session_time,
     is_trading_day,
 )
-from .metrics import level_icon, level_rank
+from .metrics import calculate_ma200_reference_prices, level_icon, level_rank
 from .opportunity import (
     evaluate_opportunity,
     format_briefing_overview,
@@ -66,6 +66,7 @@ from .opportunity import (
     save_opportunity_snapshot,
     should_send_opportunity_alert,
     snapshot_dca_action,
+    snapshot_key_drivers,
     snapshot_risk_warning,
     snapshot_should_persist,
     smart_briefing_triggers,
@@ -443,6 +444,17 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                 else ""
             )
             extra_lines = f"  参考定投：{html.escape(snapshot_dca_action(snapshot))}\n"
+            drivers = snapshot_key_drivers(snapshot)
+            if drivers:
+                extra_lines += f"  重点：{html.escape(drivers)}\n"
+            pos_ref_parts = []
+            if getattr(snapshot, "position_52w", None) is not None:
+                pos_ref_parts.append(f"52周位置 {snapshot.position_52w * 100:.0f}%")
+            ma_refs = calculate_ma200_reference_prices(getattr(snapshot, "ma200", None))
+            if ma_refs is not None:
+                pos_ref_parts.append(f"参考价 MA200 {ma_refs['ma200']:.3f} / -5% {ma_refs['minus_5']:.3f}")
+            if pos_ref_parts:
+                extra_lines += f"  {' · '.join(pos_ref_parts)}\n"
             risk = snapshot_risk_warning(snapshot)
             if risk in HIGH_RISK_WARNING_LABELS:
                 extra_lines += f"  {html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n"

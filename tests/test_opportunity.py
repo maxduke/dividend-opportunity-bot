@@ -1488,6 +1488,17 @@ def test_key_drivers_valuation_completeness_and_aligned_labels():
     drivers_inc = snapshot_key_drivers(incomplete)
     assert drivers_inc is None or "估值偏贵" not in drivers_inc
 
+    # 1b. Monotone strong valuation: even without PB, 31/45 (>=60%) still highlights 看点
+    strong_no_pb = _snapshot(47, "WATCH")
+    strong_no_pb.dividend_yield_used = 4.77
+    strong_no_pb.cn10y = 1.52
+    strong_no_pb.pb = None
+    strong_no_pb.valuation_score = 31.0
+    strong_no_pb.scoring_mode = "ABSOLUTE_FALLBACK"
+    strong_no_pb.technical_price_basis = "qfq_history_close"
+    drivers_strong = snapshot_key_drivers(strong_no_pb) or ""
+    assert "看点：估值偏优(31/45)" in drivers_strong
+
     # 2. PE/PB percentile alone must NOT collapse to 历史分位：暂无
     pb_only = _snapshot(55, "WATCH")
     pb_only.dividend_yield_percentile = None

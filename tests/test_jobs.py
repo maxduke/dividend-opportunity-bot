@@ -960,3 +960,51 @@ def test_smart_briefing_suppresses_initial_model_transition_and_flags_unavailabl
     assert should_send is True
     assert len(reasons) == 1
     assert "515450 候选模型回撤数据不可用" in reasons[0]
+
+
+def test_daily_briefing_includes_key_drivers_and_position_refs(monkeypatch, mock_calendar_preload):
+    from src import jobs
+    from src.opportunity import OpportunitySnapshot
+
+    now = datetime.fromisoformat("2026-12-23T14:50:00+08:00")
+    monkeypatch.setattr(jobs, "datetime", SimpleNamespace(now=lambda tz=None: now, fromisoformat=datetime.fromisoformat))
+    monkeypatch.setattr(jobs, "is_trading_day", lambda *_: True)
+    monkeypatch.setattr(jobs, "calendar_covers", lambda *_: True)
+
+    rules = [
+        {"id": 1, "user_id": 9, "asset_code": "515180", "asset_name": "易方达中证红利ETF", "benchmark_code": "000922", "benchmark_name": "中证红利", "is_active": 1},
+    ]
+
+    def fake_db_execute(query, *args, **kwargs):
+        if "FROM whitelist" in query:
+            return [{"user_id": 9, "daily_briefing_enabled": 1}]
+        if "FROM opportunity_rules" in query:
+            return rules
+        return []
+
+    snap = OpportunitySnapshot(
+        1, "515180", "易方达中证红利ETF", "000922", "中证红利", now.isoformat(),
+        dividend_yield_used=4.77, cn10y=1.52, pb=None,
+        valuation_score=31, long_term_score=7, tactical_score=4, crowding_score=5,
+        total_score=47, level="WATCH", scoring_model="v2", scoring_mode="ABSOLUTE_FALLBACK",
+        data_quality="INSUFFICIENT_VALUATION_HISTORY", technical_price_basis="qfq_realtime",
+        ma200=1.358, ma200_deviation=0.0215, position_52w=0.80, rsi14=57.1,
+        crowding_ratio=1.00, crowding_level="NORMAL",
+    )
+
+    send_msg = AsyncMock()
+    monkeypatch.setattr(jobs, "db_execute", fake_db_execute)
+    monkeypatch.setattr(jobs, "rule_is_current", lambda r: True)
+    monkeypatch.setattr(jobs, "_fetch_all_realtime_quotes", AsyncMock(return_value=({"515180": object()}, True)))
+    monkeypatch.setattr(jobs, "_load_opportunity_history", AsyncMock(return_value={}))
+    monkeypatch.setattr(jobs, "evaluate_opportunity", AsyncMock(return_value=snap))
+    monkeypatch.setattr(jobs, "save_opportunity_snapshot", Mock())
+    monkeypatch.setattr(jobs, "record_rule_evaluation", Mock())
+
+    ctx = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send_msg))
+    asyncio.run(jobs._daily_briefing_job(ctx))
+
+    text = send_msg.await_args.kwargs["text"]
+    assert "重点：看点：估值偏优(31/45)" in text
+    assert "52周位置 80%" in text
+    assert "参考价 MA200 1.358 / -5% 1.290" in text

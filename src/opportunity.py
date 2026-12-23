@@ -1518,12 +1518,12 @@ def snapshot_key_drivers(snapshot: OpportunitySnapshot) -> Optional[str]:
     strong: list[str] = []
     drags: list[str] = []
 
-    if _snapshot_valuation_components_complete(snapshot):
-        val_ratio = float(snapshot.valuation_score or 0) / 45.0
-        if val_ratio >= 0.60:
-            strong.append(f"估值偏优({snapshot.valuation_score:.0f}/45)")
-        elif val_ratio <= 0.30:
-            drags.append(f"估值偏贵({snapshot.valuation_score:.0f}/45)")
+    val_ratio = float(snapshot.valuation_score or 0) / 45.0
+    if snapshot.dividend_yield_used is not None and val_ratio >= 0.60:
+        # Monotone: missing PB/bond can only reduce the score, so >=27/45 is already strong.
+        strong.append(f"估值偏优({snapshot.valuation_score:.0f}/45)")
+    elif _snapshot_valuation_components_complete(snapshot) and val_ratio <= 0.30:
+        drags.append(f"估值偏贵({snapshot.valuation_score:.0f}/45)")
 
     has_long_term_metric = snapshot.ma200_deviation is not None or (
         snapshot.drawdown_score is not None and snapshot.active_model_available is True
