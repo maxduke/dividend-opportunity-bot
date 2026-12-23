@@ -1451,6 +1451,33 @@ def _position_bar(position: float, width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
+def _classify_ma200_label(ma200_deviation: float) -> str:
+    dev = ma200_deviation * 100
+    if dev <= -5:
+        return "低于年线"
+    if dev <= 5:
+        return "贴近均线"
+    return "高于年线"
+
+
+def _classify_rsi14_label(rsi14: float) -> str:
+    if rsi14 < 35:
+        return "偏超卖"
+    if rsi14 < 50:
+        return "偏弱"
+    if rsi14 <= 65:
+        return "中性"
+    return "偏强"
+
+
+_DRIVER_CROWDING_LABELS = {
+    "LOW": "低拥挤",
+    "NORMAL": "拥挤正常",
+    "ELEVATED": "拥挤偏热",
+    "OVERHEATED": "拥挤过热",
+}
+
+
 def snapshot_one_line_summary(snapshot: OpportunitySnapshot) -> str:
     """Concise diagnostic synthesis without trading directives."""
     parts: list[str] = []
@@ -1465,28 +1492,12 @@ def snapshot_one_line_summary(snapshot: OpportunitySnapshot) -> str:
         parts.append(f"股息率 {snapshot.dividend_yield_used:.2f}%")
 
     if snapshot.ma200_deviation is not None:
-        dev = snapshot.ma200_deviation * 100
-        if dev <= -5:
-            pos_hint = "低于年线"
-        elif dev <= 5:
-            pos_hint = "贴近均线"
-        else:
-            pos_hint = "高于年线"
-        parts.append(f"MA200 {dev:+.1f}%({pos_hint})")
+        parts.append(f"MA200 {snapshot.ma200_deviation * 100:+.1f}%({_classify_ma200_label(snapshot.ma200_deviation)})")
     elif snapshot.position_52w is not None:
         parts.append(f"52周位置 {snapshot.position_52w * 100:.0f}%")
 
     if snapshot.rsi14 is not None:
-        rsi = snapshot.rsi14
-        if rsi < 35:
-            rsi_hint = "偏超卖"
-        elif rsi < 50:
-            rsi_hint = "偏弱"
-        elif rsi <= 65:
-            rsi_hint = "中性"
-        else:
-            rsi_hint = "偏强"
-        parts.append(f"RSI14 {rsi:.0f}({rsi_hint})")
+        parts.append(f"RSI14 {snapshot.rsi14:.0f}({_classify_rsi14_label(snapshot.rsi14)})")
 
     if snapshot.crowding_level == "OVERHEATED":
         parts.append("拥挤过热")
@@ -1507,7 +1518,7 @@ def snapshot_key_drivers(snapshot: OpportunitySnapshot) -> Optional[str]:
     strong: list[str] = []
     drags: list[str] = []
 
-    if snapshot.dividend_yield_used is not None:
+    if _snapshot_valuation_components_complete(snapshot):
         val_ratio = float(snapshot.valuation_score or 0) / 45.0
         if val_ratio >= 0.60:
             strong.append(f"估值偏优({snapshot.valuation_score:.0f}/45)")
@@ -1521,31 +1532,38 @@ def snapshot_key_drivers(snapshot: OpportunitySnapshot) -> Optional[str]:
         lt_ratio = float(snapshot.long_term_score or 0) / 25.0
         if lt_ratio >= 0.60:
             if snapshot.ma200_deviation is not None:
-                strong.append(f"长期低位(MA200 {snapshot.ma200_deviation * 100:+.1f}%)")
+                strong.append(
+                    f"{_classify_ma200_label(snapshot.ma200_deviation)}"
+                    f"(MA200 {snapshot.ma200_deviation * 100:+.1f}%)"
+                )
             else:
                 strong.append(f"长期低位({snapshot.long_term_score:.0f}/25)")
         elif lt_ratio <= 0.30:
             if snapshot.ma200_deviation is not None:
-                drags.append(f"位置偏高(MA200 {snapshot.ma200_deviation * 100:+.1f}%)")
-            elif snapshot.position_52w is not None:
-                drags.append(f"位置偏高(52周 {snapshot.position_52w * 100:.0f}%)")
+                drags.append(
+                    f"{_classify_ma200_label(snapshot.ma200_deviation)}"
+                    f"(MA200 {snapshot.ma200_deviation * 100:+.1f}%)"
+                )
             else:
-                drags.append(f"位置偏高({snapshot.long_term_score:.0f}/25)")
+                drags.append(f"长期弱({snapshot.long_term_score:.0f}/25)")
 
     if snapshot.rsi14 is not None:
         tac_ratio = float(snapshot.tactical_score or 0) / 20.0
+        rsi_text = f"RSI14 {snapshot.rsi14:.0f}({_classify_rsi14_label(snapshot.rsi14)})"
         if tac_ratio >= 0.60:
-            strong.append(f"短期偏超卖(RSI14 {snapshot.rsi14:.0f})")
+            strong.append(rsi_text)
         elif tac_ratio <= 0.30:
-            rsi_tag = "短期偏强" if snapshot.rsi14 >= 65 else "RSI偏高"
-            drags.append(f"{rsi_tag}(RSI14 {snapshot.rsi14:.0f})")
+            drags.append(rsi_text)
 
-    crowd_ratio_pts = float(snapshot.crowding_score or 0) / 10.0
-    if crowd_ratio_pts >= 0.60 and snapshot.crowding_ratio is not None:
-        strong.append(f"筹码清爽({snapshot.crowding_ratio:.2f}x)")
-    elif crowd_ratio_pts <= 0.30 and snapshot.crowding_ratio is not None:
-        crowd_tag = "拥挤过热" if snapshot.crowding_level == "OVERHEATED" else "拥挤偏热"
-        drags.append(f"{crowd_tag}({snapshot.crowding_ratio:.2f}x)")
+    if snapshot.crowding_ratio is not None:
+        crowd_ratio_pts = float(snapshot.crowding_score or 0) / 10.0
+        crowd_level = snapshot.crowding_level or classify_crowding_level(snapshot.crowding_ratio)
+        crowd_tag = _DRIVER_CROWDING_LABELS.get(crowd_level or "", "拥挤正常")
+        crowd_text = f"{crowd_tag}({snapshot.crowding_ratio:.2f}x)"
+        if crowd_ratio_pts >= 0.60:
+            strong.append(crowd_text)
+        elif crowd_ratio_pts <= 0.30:
+            drags.append(crowd_text)
 
     segments: list[str] = []
     if strong:
@@ -1621,16 +1639,18 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     pe_pb_line = f"{pe_part} · PB：{f(snapshot.pb, 2)}\n" if snapshot.pb is not None else f"{pe_part}\n"
 
     mode_label = _display_label(SCORING_MODE_LABELS, snapshot.scoring_mode)
-    if snapshot.dividend_yield_percentile is None and snapshot.spread_percentile is None:
+    pct_parts: list[str] = []
+    if snapshot.dividend_yield_percentile is not None:
+        pct_parts.append(f"股息率 {snapshot.dividend_yield_percentile * 100:.0f}%")
+    if snapshot.spread_percentile is not None:
+        pct_parts.append(f"利差 {snapshot.spread_percentile * 100:.0f}%")
+    if snapshot.pe_percentile is not None:
+        pct_parts.append(f"PE {snapshot.pe_percentile * 100:.0f}%")
+    if snapshot.pb_percentile is not None:
+        pct_parts.append(f"PB {snapshot.pb_percentile * 100:.0f}%")
+    if not pct_parts:
         percentile_lines = f"历史分位：暂无（<code>{html.escape(mode_label)}</code>）\n"
     else:
-        dy_pct = "暂无" if snapshot.dividend_yield_percentile is None else f"{snapshot.dividend_yield_percentile * 100:.0f}%"
-        sp_pct = "暂无" if snapshot.spread_percentile is None else f"{snapshot.spread_percentile * 100:.0f}%"
-        pct_parts = [f"股息率 {dy_pct}", f"利差 {sp_pct}"]
-        if snapshot.pe_percentile is not None:
-            pct_parts.append(f"PE {snapshot.pe_percentile * 100:.0f}%")
-        if snapshot.pb_percentile is not None:
-            pct_parts.append(f"PB {snapshot.pb_percentile * 100:.0f}%")
         percentile_lines = (
             f"分位：{' · '.join(pct_parts)}\n"
             f"评分模式：<code>{html.escape(mode_label)}</code>\n"

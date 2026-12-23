@@ -1420,7 +1420,10 @@ def test_compact_detail_deduplicates_and_shows_key_drivers():
     drivers = snapshot_key_drivers(snap)
     assert drivers is not None
     assert "看点：估值偏优(39/45)" in drivers
-    assert "拖累：" in drivers and "位置偏高(MA200 +8.6%)" in drivers and "拥挤偏热(1.59x)" in drivers
+    assert "拖累：" in drivers
+    assert "高于年线(MA200 +8.6%)" in drivers
+    assert "RSI14 56(中性)" in drivers
+    assert "拥挤偏热(1.59x)" in drivers
 
     detail = format_opportunity_detail(snap)
     assert f"重点：{drivers}" in detail
@@ -1456,6 +1459,69 @@ def test_compact_detail_deduplicates_and_shows_key_drivers():
     snap.drawdown_score = None
     drivers_new = snapshot_key_drivers(snap)
     assert drivers_new is not None
-    assert "位置偏高" not in drivers_new
-    assert "RSI偏高" not in drivers_new and "战术偏强" not in drivers_new
+    assert "高于年线" not in drivers_new and "贴近均线" not in drivers_new
+    assert "RSI14" not in drivers_new
     assert "估值偏优(39/45)" in drivers_new
+
+
+def test_key_drivers_valuation_completeness_and_aligned_labels():
+    from src.opportunity import snapshot_key_drivers
+
+    # 1. Incomplete valuation components (missing cn10y and pb) must NOT flag 估值偏贵
+    incomplete = _snapshot(40, "NEUTRAL")
+    incomplete.dividend_yield_used = 4.20
+    incomplete.cn10y = None
+    incomplete.pb = None
+    incomplete.valuation_score = 12.0
+    incomplete.scoring_mode = "ABSOLUTE_FALLBACK"
+    incomplete.technical_price_basis = "qfq_realtime"
+    drivers_inc = snapshot_key_drivers(incomplete)
+    assert drivers_inc is None or "估值偏贵" not in drivers_inc
+
+    # 2. PE/PB percentile alone must NOT collapse to 历史分位：暂无
+    pb_only = _snapshot(55, "WATCH")
+    pb_only.dividend_yield_percentile = None
+    pb_only.spread_percentile = None
+    pb_only.pe_percentile = None
+    pb_only.pb_percentile = 0.90
+    pb_only.scoring_mode = "ABSOLUTE_FALLBACK"
+    detail_pb = format_opportunity_detail(pb_only)
+    assert "分位：PB 90%" in detail_pb
+    assert "历史分位：暂无" not in detail_pb
+
+    # 3. All 5 review classification cases align strictly with existing labels
+    def _scored_snap(score, level):
+        s = _snapshot(score, level)
+        s.scoring_mode = "ABSOLUTE_FALLBACK"
+        return s
+
+    s_rsi40 = _scored_snap(60, "MODERATE")
+    s_rsi40.rsi14 = 40.0
+    s_rsi40.tactical_score = 14.0
+    d_rsi40 = snapshot_key_drivers(s_rsi40) or ""
+    assert "RSI14 40(偏弱)" in d_rsi40 and "偏超卖" not in d_rsi40
+
+    s_rsi60 = _scored_snap(50, "WATCH")
+    s_rsi60.rsi14 = 60.0
+    s_rsi60.tactical_score = 4.0
+    d_rsi60 = snapshot_key_drivers(s_rsi60) or ""
+    assert "RSI14 60(中性)" in d_rsi60 and "RSI偏高" not in d_rsi60
+
+    s_rsi65 = _scored_snap(45, "WATCH")
+    s_rsi65.rsi14 = 65.0
+    s_rsi65.tactical_score = 0.0
+    d_rsi65 = snapshot_key_drivers(s_rsi65) or ""
+    assert "RSI14 65(中性)" in d_rsi65 and "偏强" not in d_rsi65
+
+    s_crowd = _scored_snap(50, "WATCH")
+    s_crowd.crowding_ratio = 1.20
+    s_crowd.crowding_level = "NORMAL"
+    s_crowd.crowding_score = 2.0
+    d_crowd = snapshot_key_drivers(s_crowd) or ""
+    assert "拥挤正常(1.20x)" in d_crowd and "拥挤偏热" not in d_crowd
+
+    s_ma = _scored_snap(50, "WATCH")
+    s_ma.ma200_deviation = 0.01
+    s_ma.long_term_score = 7.0
+    d_ma = snapshot_key_drivers(s_ma) or ""
+    assert "贴近均线(MA200 +1.0%)" in d_ma and "位置偏高" not in d_ma
