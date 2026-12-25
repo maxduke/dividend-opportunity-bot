@@ -605,7 +605,7 @@ def _draw_trend_panel(
             zorder=6,
         )
         fig.text(
-            0.06, 0.716, "历史不足 2 年或长历史不可用，展示近期走势与均线",
+            0.06, 0.716, "当前趋势窗口或有效历史不足，展示走势与均线",
             fontproperties=_resolve_font_properties(size=7.8),
             color=_TEXT_SECONDARY, va="center",
         )

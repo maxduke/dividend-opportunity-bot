@@ -71,7 +71,7 @@ Docker 部署请保留 `.env.example` 中的 `DB_FILE=/app/data/rules.db`，确�
 | `CHECK_INTERVAL_SECONDS`      | 启用盘中监控时的规则检查间隔（秒）。 | `60`   |
 | `ENABLE_INTRADAY_MONITOR`     | 是否启用盘中循环及自动告警；场外联接基金建议关闭，场内 ETF 可开启。 | `false` |
 | `RSI_PERIOD`                  | Opportunity 的 RSI 技术因子周期。 | `6`    |
-| `TECHNICAL_HISTORY_DAYS`      | 获取 MA200 / 52 周指标、5 年对数趋势通道与 `/opchart` 的自然日窗口（默认即可开箱使用趋势高位提示，无需开启研究开关）。 | `1800` |
+| `TECHNICAL_HISTORY_DAYS`      | 获取 MA200 / 52 周指标、5 年对数趋势通道与 `/opchart` 的自然日窗口（默认即可开箱使用趋势高位提示，无需开启研究开关）。旧版 `.env` 若显式写了 `550`（且关闭回撤诊断），升级后建议删除该行或改为 `1800`。 | `1800` |
 | `ENABLE_DRAWDOWN_DIAGNOSTICS` | 是否启用回撤与历史最大回撤研究诊断指标（不改变 V2 决策）。 | `false` |
 | `ENABLE_DRAWDOWN_SHADOW`      | 是否计算影子候选模型 `v2_dd_15_10_v1`（需同时开启回撤诊断，仅记录不告警）。 | `false` |
 | `DRAWDOWN_HISTORY_DAYS`       | 回撤分位（3 年参考）与历史最大回撤所需的长历史自然日窗口。 | `1800` |
