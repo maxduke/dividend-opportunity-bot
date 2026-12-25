@@ -86,10 +86,10 @@ RSI_LABEL = f"RSI{RSI_PERIOD}"
 # Opportunity technical history is always forward-adjusted.  This is a
 # correctness invariant, not an end-user scoring switch.
 PRICE_ADJUSTMENT = 'qfq'
-TECHNICAL_HISTORY_DAYS = _parse_int('TECHNICAL_HISTORY_DAYS', 550)
+TECHNICAL_HISTORY_DAYS = _parse_int('TECHNICAL_HISTORY_DAYS', 1800)
 ENABLE_DRAWDOWN_DIAGNOSTICS = _parse_bool('ENABLE_DRAWDOWN_DIAGNOSTICS', False)
 ENABLE_DRAWDOWN_SHADOW = _parse_bool('ENABLE_DRAWDOWN_SHADOW', False)
-DRAWDOWN_HISTORY_DAYS = _parse_int('DRAWDOWN_HISTORY_DAYS', 1800)
+DRAWDOWN_HISTORY_DAYS = _parse_int('DRAWDOWN_HISTORY_DAYS', max(1800, TECHNICAL_HISTORY_DAYS))
 CHART_FONT_PATH = os.getenv('CHART_FONT_PATH', '').strip()
 ENABLE_INTRADAY_MONITOR = _parse_bool('ENABLE_INTRADAY_MONITOR')
 VALUATION_CACHE_HOURS = _parse_float('VALUATION_CACHE_HOURS', 12.0)
@@ -242,6 +242,7 @@ CROWDING_LEVEL_LABELS = {
 HIGH_RISK_WARNING_LABELS = {
     'OVERHEATED_HIGH': '🔥 高位过热区：建议暂停定投，可评估分批止盈',
     'OVERVALUED_HIGH': '⚠️ 高位偏贵区：建议暂停定投，注意回撤风险',
+    'STRETCHED_HIGH': '⏸️ 趋势高位区：建议暂停定投，等回落再补（不建议卖出底仓）',
 }
 BRIEFING_OFF = 0
 BRIEFING_DAILY = 1
@@ -477,6 +478,12 @@ def log_config():
             f"超时: {HITHINK_TIMEOUT_SECONDS}秒，最大重试: {HITHINK_MAX_RETRIES}"
         )
         logger.info("AKShare代理补丁: 已跳过（hithink 模式不启用付费代理）")
+        if TECHNICAL_HISTORY_DAYS > HITHINK_ETF_MAX_SAFE_DAYS:
+            logger.warning(
+                "hithink 模式下 ETF 历史窗口上限为 5 个自然年，"
+                "TECHNICAL_HISTORY_DAYS=%s 将被自动裁剪。",
+                TECHNICAL_HISTORY_DAYS,
+            )
         if ENABLE_DRAWDOWN_DIAGNOSTICS and DRAWDOWN_HISTORY_DAYS > HITHINK_ETF_MAX_SAFE_DAYS:
             logger.warning(
                 "hithink 模式下 ETF 历史窗口上限为 5 个自然年，"

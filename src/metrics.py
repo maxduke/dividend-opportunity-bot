@@ -21,6 +21,7 @@ from .scoring_config import (
     HIGH_RISK_DY_PERCENTILE_MAX,
     HIGH_RISK_MA200_DEVIATION_MIN,
     HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX,
+    HIGH_RISK_TREND_Z_MIN,
     HIGH_RISK_VALUATION_SCORE_MAX,
     MA200_BUCKETS,
     OPPORTUNITY_LEVELS,
@@ -517,8 +518,9 @@ def assess_high_risk_warning(
     ma200_deviation: Optional[float] = None,
     crowding_ratio: Optional[float] = None,
     total_score: Optional[float] = None,
+    trend_channel_z: Optional[float] = None,
 ) -> Optional[str]:
-    """Identify stretched high-valuation or high-crowding zones (no sell scoring)."""
+    """Identify stretched high-valuation, high-crowding, or trend-channel high zones (no sell scoring)."""
     if _advice_data_is_degraded(scoring_mode, technical_price_basis, data_quality):
         return None
     val_s = _finite_float(valuation_score)
@@ -526,6 +528,7 @@ def assess_high_risk_warning(
     ma_dev = _finite_float(ma200_deviation)
     crowd = _finite_float(crowding_ratio)
     tot = _finite_float(total_score)
+    trend_z = _finite_float(trend_channel_z)
 
     expensive_by_score = (
         valuation_components_complete
@@ -547,6 +550,8 @@ def assess_high_risk_warning(
         and tot < HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX
     ):
         return "OVERVALUED_HIGH"
+    if stretched and trend_z is not None and trend_z >= HIGH_RISK_TREND_Z_MIN:
+        return "STRETCHED_HIGH"
     return None
 
 
@@ -565,6 +570,8 @@ def recommend_dca_action(
         return "暂停定投/评估止盈"
     if risk_warning == "OVERVALUED_HIGH":
         return "暂停定投/注意回撤"
+    if risk_warning == "STRETCHED_HIGH":
+        return "暂停定投/等回落"
     normalized_level = level or "NEUTRAL"
     multiplier = SMART_DCA_MULTIPLIERS.get(normalized_level, 0.5)
     if normalized_level == "NEUTRAL":

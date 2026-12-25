@@ -394,3 +394,25 @@ def test_trend_legend_single_row_and_score_bar_subtotals():
     assert "估值 39/45 · 技术与拥挤 7/55" in all_text
     assert "看点：估值偏优(39/45)" in all_text
     fig.clear()
+
+
+def test_render_stretched_high_warning_badge():
+    from matplotlib.figure import Figure
+    from src.chart_renderer import _draw_header
+
+    snap = _make_snapshot(
+        valuation_score=24.0,
+        dividend_yield_percentile=0.45,
+        ma200_deviation=0.12,
+        crowding_ratio=1.1,
+        crowding_level="NORMAL",
+        total_score=40.0,
+        level="NEUTRAL",
+        trend_channel_z=1.35,
+    )
+    fig = Figure(figsize=(7.6, 9.8), dpi=150)
+    _draw_header(fig, snap)
+    all_text = " ".join(t.get_text() for t in fig.texts)
+    assert "暂停定投/等回落" in all_text
+    assert "趋势高位" in all_text
+    fig.clear()

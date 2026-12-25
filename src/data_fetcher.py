@@ -376,7 +376,7 @@ def _valid_close_count(frame) -> int:
 
 
 def history_is_sufficient(frame, days: int) -> bool:
-    minimum = 252 if days >= TECHNICAL_HISTORY_DAYS else RSI_PERIOD + 1
+    minimum = 252 if days >= min(TECHNICAL_HISTORY_DAYS, 550) else RSI_PERIOD + 1
     return _valid_close_count(frame) >= minimum
 
 
@@ -1295,6 +1295,15 @@ async def get_long_history_data_cached(
             cached = None
         if history_cache_is_fresh(cached, days, current, is_long=True):
             return cached
+
+        short_cache = context.bot_data.setdefault(KEY_HIST_CACHE, {})
+        cached_short = short_cache.get(asset_code)
+        if _frame_matches_provider(cached_short, provider) and history_cache_is_fresh(
+            cached_short, days, current, is_long=True
+        ):
+            long_cache[asset_code] = cached_short
+            context.bot_data.setdefault(KEY_LONG_HIST_FAILURE_CACHE, {}).pop(asset_code, None)
+            return cached_short
 
         refreshed_at = context.bot_data.get(KEY_CACHE_REFRESHED_AT)
         persisted_hit, persisted_existing = _load_persisted_history(

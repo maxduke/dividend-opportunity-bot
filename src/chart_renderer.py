@@ -366,7 +366,12 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         hint_text = f"参考定投：{dca_text}"
         hint_color = _TEXT_SECONDARY
         if risk in HIGH_RISK_WARNING_LABELS:
-            hint_text += f"  |  {'高位过热' if risk == 'OVERHEATED_HIGH' else '高位偏贵'}"
+            risk_badge = {
+                "OVERHEATED_HIGH": "高位过热",
+                "OVERVALUED_HIGH": "高位偏贵",
+                "STRETCHED_HIGH": "趋势高位",
+            }.get(risk, "高位风险")
+            hint_text += f"  |  {risk_badge}"
             hint_color = _COLOR_HIGH
         elif snapshot.crowding_level == "OVERHEATED":
             hint_text += "  |  拥挤过热（已封顶）"

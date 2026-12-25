@@ -1546,3 +1546,78 @@ def test_key_drivers_valuation_completeness_and_aligned_labels():
     s_ma.long_term_score = 7.0
     d_ma = snapshot_key_drivers(s_ma) or ""
     assert "贴近均线(MA200 +1.0%)" in d_ma and "位置偏高" not in d_ma
+
+
+def test_evaluate_opportunity_computes_trend_channel_z_and_stretched_high(monkeypatch):
+    import numpy as np
+    from src import opportunity
+    from src.config import HIGH_RISK_WARNING_LABELS
+    from src.data_fetcher import RealtimeQuote
+    from src.market import CHINA_CALENDAR
+    from src.opportunity import (
+        format_briefing_overview,
+        smart_briefing_triggers,
+        snapshot_dca_action,
+        snapshot_risk_warning,
+    )
+
+    xshg_days = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2023-01-01", end_date="2026-12-15")]
+    dates = xshg_days[-600:]
+    # Gentle uptrend followed by a sharp rally so MA200 >= +10% and causal log-trend Z >= +1.0σ
+    t = np.arange(len(dates), dtype=float)
+    closes = np.exp(0.0002 * t)
+    closes[-40:] *= np.linspace(1.0, 1.22, 40)
+    hist_df = pd.DataFrame(
+        {"收盘": closes, "成交额": np.full(len(dates), 1e8)},
+        index=pd.DatetimeIndex(dates),
+    )
+    hist_df.attrs.update(
+        price_basis="qfq",
+        price_basis_asof=dates[-1].isoformat(),
+        technical_history_days=1800,
+    )
+
+    now = datetime.fromisoformat(f"{dates[-1].isoformat()}T14:50:00+08:00")
+    monkeypatch.setattr(opportunity, "_now", lambda: now)
+    monkeypatch.setattr(opportunity, "ensure_trade_days_loaded", AsyncMock())
+    val_row = {
+        "benchmark_code": "000922",
+        "valuation_date": dates[-1].isoformat(),
+        "benchmark_name": "中证红利",
+        "pe1": 7.5,
+        "pe2": 7.5,
+        "pb": 0.85,
+        "dividend_yield1": 4.8,
+        "dividend_yield2": 4.8,
+        "source": "csindex",
+    }
+    bond_row = {"yield_date": dates[-1].isoformat(), "cn10y": 1.8, "source": "chinabond"}
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=val_row))
+    monkeypatch.setattr(opportunity, "get_valuation_history", lambda *args, **kwargs: [val_row])
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond_row))
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond_row])
+
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922", min_score=60)
+    snap = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=RealtimeQuote(float(closes[-1]), now),
+            hist_df=hist_df,
+        )
+    )
+    assert snap.trend_channel_z is not None and snap.trend_channel_z >= 1.0
+    assert snap.ma200_deviation is not None and snap.ma200_deviation >= 0.10
+    assert snapshot_risk_warning(snap) == "STRETCHED_HIGH"
+    assert snapshot_dca_action(snap) == "暂停定投/等回落"
+
+    detail = format_opportunity_detail(snap)
+    assert f"对数趋势通道：Z={snap.trend_channel_z:+.2f}σ（近5年因果口径）" in detail
+    assert HIGH_RISK_WARNING_LABELS["STRETCHED_HIGH"] in detail
+
+    overview = format_briefing_overview([rule], {1: snap})
+    assert "⏸️趋势高位" in overview
+
+    # Smart briefing remains silent for STRETCHED_HIGH when below threshold & healthy
+    should_send, reasons = smart_briefing_triggers([rule], {1: snap}, now=now)
+    assert should_send is False and reasons == []
