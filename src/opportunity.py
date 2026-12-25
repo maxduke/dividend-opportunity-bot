@@ -71,6 +71,7 @@ from .metrics import (
     calculate_crowding_ratio,
     calculate_dividend_bond_ratio,
     calculate_history_summary,
+    calculate_log_trend_channel,
     calculate_ma,
     calculate_ma200,
     calculate_ma200_deviation,
@@ -199,6 +200,7 @@ class OpportunitySnapshot:
     active_model_available: Optional[bool] = None
     ma200_score: Optional[float] = None
     drawdown_score: Optional[float] = None
+    trend_channel_z: Optional[float] = None
 
 
 def _now() -> datetime:
@@ -406,6 +408,23 @@ def _quality(
     if not dy_history_complete or not spread_history_complete:
         return "INSUFFICIENT_VALUATION_HISTORY"
     return "OK"
+
+
+def configured_trend_window_days() -> int:
+    """Return the single calendar-day window shared by decision and chart trend channels."""
+    return (
+        max(TECHNICAL_HISTORY_DAYS, DRAWDOWN_HISTORY_DAYS)
+        if ENABLE_DRAWDOWN_DIAGNOSTICS
+        else TECHNICAL_HISTORY_DAYS
+    )
+
+
+def compute_trend_channel(closes: pd.Series):
+    """Single shared entry point for both decision Z and chart trend channel."""
+    return calculate_log_trend_channel(
+        closes,
+        max_calendar_days=configured_trend_window_days(),
+    )
 
 
 async def evaluate_opportunity(
@@ -703,20 +722,20 @@ async def evaluate_opportunity(
 
     dd_features: Optional[DrawdownFeatures] = None
     shadow_result = None
+    dd_frame = None
     if ENABLE_DRAWDOWN_DIAGNOSTICS:
         dd_frame = long_hist_df
         if dd_frame is None:
-            if supplied_history:
+            long_cache = bot_data.get(KEY_LONG_HIST_CACHE, {})
+            cached_long = long_cache.get(pricing_code)
+            if history_cache_is_fresh(cached_long, DRAWDOWN_HISTORY_DAYS, now, is_long=True):
+                dd_frame = cached_long
+            elif supplied_history:
                 dd_frame = hist_df
             else:
-                long_cache = bot_data.get(KEY_LONG_HIST_CACHE, {})
-                cached_long = long_cache.get(pricing_code)
-                if history_cache_is_fresh(cached_long, DRAWDOWN_HISTORY_DAYS, now, is_long=True):
-                    dd_frame = cached_long
-                else:
-                    dd_frame = await get_long_history_data_cached(
-                        context, pricing_code, DRAWDOWN_HISTORY_DAYS, now
-                    )
+                dd_frame = await get_long_history_data_cached(
+                    context, pricing_code, DRAWDOWN_HISTORY_DAYS, now
+                )
 
         if not technical_basis_available:
             dd_features = DrawdownFeatures(
@@ -773,6 +792,36 @@ async def evaluate_opportunity(
                 scoring_mode=scoring_mode,
                 crowding_ratio=crowding_ratio,
             )
+
+    trend_channel_z: Optional[float] = None
+    if technical_basis_available:
+        trend_frame = (
+            dd_frame
+            if (
+                ENABLE_DRAWDOWN_DIAGNOSTICS
+                and dd_frame is not None
+                and not dd_frame.empty
+                and "收盘" in dd_frame.columns
+                and dd_frame.attrs.get("price_basis") == "qfq"
+                and (
+                    long_hist_df is not None
+                    or supplied_history
+                    or history_dates_are_current(dd_frame, now)
+                )
+            )
+            else hist_df
+        )
+
+        if trend_frame is not None:
+            if trend_frame is hist_df:
+                trend_closes = closes
+            else:
+                trend_series = build_indicator_close_series(trend_frame, quote, now=now)
+                trend_closes = trend_series.closes if not trend_series.closes.empty else None
+            if trend_closes is not None and not trend_closes.empty:
+                tc = compute_trend_channel(trend_closes)
+                if tc is not None:
+                    trend_channel_z = float(tc.current_z)
 
     def _iso_or_none(value: Optional[date]) -> Optional[str]:
         return value.isoformat() if isinstance(value, date) else None
@@ -905,6 +954,7 @@ async def evaluate_opportunity(
         active_model_available=active_model_available,
         ma200_score=ma200_subscore,
         drawdown_score=drawdown_subscore,
+        trend_channel_z=trend_channel_z,
     )
     if previous_snapshot is None and int(rule["id"]) > 0 and database._conn is not None:
         try:
@@ -1017,8 +1067,8 @@ def save_opportunity_snapshot(
             drawdown_feature_version, shadow_model_id, shadow_ma200_score,
             shadow_drawdown_score, shadow_total_score, shadow_level, shadow_reason,
             active_model_available, ma200_score, drawdown_score,
-            alert_sent, spot_price
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            alert_sent, spot_price, trend_channel_z
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             snapshot.rule_id,
@@ -1103,6 +1153,7 @@ def save_opportunity_snapshot(
             snapshot.drawdown_score,
             int(alert_sent),
             snapshot.spot_price,
+            snapshot.trend_channel_z,
         ),
         swallow_errors=not (critical or alert_sent),
         return_lastrowid=True,
@@ -1263,6 +1314,7 @@ def snapshot_risk_warning(snapshot: OpportunitySnapshot) -> Optional[str]:
         ma200_deviation=snapshot.ma200_deviation,
         crowding_ratio=snapshot.crowding_ratio,
         total_score=snapshot.total_score,
+        trend_channel_z=getattr(snapshot, "trend_channel_z", None),
     )
 
 
@@ -1314,6 +1366,8 @@ def format_briefing_overview(ordered_rules, snapshots: dict) -> str:
             badge = " 🔥高位过热"
         elif risk == "OVERVALUED_HIGH":
             badge = " ⚠️高位偏贵"
+        elif risk == "STRETCHED_HIGH":
+            badge = " ⏸️趋势高位"
         elif snap.crowding_level == "OVERHEATED":
             badge = " ⚠️拥挤过热"
         else:
@@ -1825,6 +1879,11 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         ref_prices_line = f"参考价位：{' | '.join(ref_parts)}\n"
     else:
         ref_prices_line = ""
+    trend_z_line = (
+        f"对数趋势通道：Z={snapshot.trend_channel_z:+.2f}σ（近5年因果口径）\n"
+        if snapshot.trend_channel_z is not None
+        else ""
+    )
     drawdown_section = _format_drawdown_diagnostic_section(snapshot)
     return (
         f"{icon} <b>红利机会 · {html.escape(_display_label(OPPORTUNITY_LEVEL_LABELS, snapshot.level))}</b>\n"
@@ -1849,7 +1908,8 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"{price_lines}"
         f"{ma_line}"
         f"{position_52w_line}"
-        f"{ref_prices_line}\n"
+        f"{ref_prices_line}"
+        f"{trend_z_line}\n"
         f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / 20 · 🌊 <b>拥挤风控</b> {snapshot.crowding_score:.0f} / 10\n"
         f"RSI14：{f(snapshot.rsi14, 2)}\n"
         f"{crowding_line}"

@@ -21,6 +21,7 @@ from .scoring_config import (
     HIGH_RISK_DY_PERCENTILE_MAX,
     HIGH_RISK_MA200_DEVIATION_MIN,
     HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX,
+    HIGH_RISK_TREND_Z_MIN,
     HIGH_RISK_VALUATION_SCORE_MAX,
     MA200_BUCKETS,
     OPPORTUNITY_LEVELS,
@@ -29,6 +30,7 @@ from .scoring_config import (
     RSI14_BUCKETS,
     SMART_DCA_MULTIPLIERS,
     SPREAD_BUCKETS,
+    TREND_CHANNEL_MAX_SESSIONS,
 )
 
 
@@ -164,11 +166,18 @@ def calculate_log_trend_channel(
     *,
     min_obs: int = 504,
     min_span_years: float = 2.0,
+    max_sessions: Optional[int] = TREND_CHANNEL_MAX_SESSIONS,
+    max_calendar_days: Optional[int] = None,
 ) -> Optional[LogTrendChannel]:
     """Fit a log-linear OLS channel over positive finite closes; diagnostic only."""
     if closes is None or closes.empty:
         return None
     normalized = _normalize_date_series(closes)
+    if max_calendar_days is not None and max_calendar_days > 0 and not normalized.empty:
+        cutoff = normalized.index.max() - pd.Timedelta(days=int(max_calendar_days))
+        normalized = normalized.loc[normalized.index >= cutoff]
+    if max_sessions is not None and max_sessions > 0 and len(normalized) > max_sessions:
+        normalized = normalized.iloc[-max_sessions:]
     if len(normalized) < min_obs:
         return None
     dates = [ts.date() for ts in normalized.index]
@@ -517,8 +526,9 @@ def assess_high_risk_warning(
     ma200_deviation: Optional[float] = None,
     crowding_ratio: Optional[float] = None,
     total_score: Optional[float] = None,
+    trend_channel_z: Optional[float] = None,
 ) -> Optional[str]:
-    """Identify stretched high-valuation or high-crowding zones (no sell scoring)."""
+    """Identify stretched high-valuation, high-crowding, or trend-channel high zones (no sell scoring)."""
     if _advice_data_is_degraded(scoring_mode, technical_price_basis, data_quality):
         return None
     val_s = _finite_float(valuation_score)
@@ -526,6 +536,7 @@ def assess_high_risk_warning(
     ma_dev = _finite_float(ma200_deviation)
     crowd = _finite_float(crowding_ratio)
     tot = _finite_float(total_score)
+    trend_z = _finite_float(trend_channel_z)
 
     expensive_by_score = (
         valuation_components_complete
@@ -547,6 +558,8 @@ def assess_high_risk_warning(
         and tot < HIGH_RISK_OVERVALUED_TOTAL_SCORE_MAX
     ):
         return "OVERVALUED_HIGH"
+    if stretched and trend_z is not None and trend_z >= HIGH_RISK_TREND_Z_MIN:
+        return "STRETCHED_HIGH"
     return None
 
 
@@ -565,6 +578,8 @@ def recommend_dca_action(
         return "暂停定投/评估止盈"
     if risk_warning == "OVERVALUED_HIGH":
         return "暂停定投/注意回撤"
+    if risk_warning == "STRETCHED_HIGH":
+        return "暂停定投/等回落"
     normalized_level = level or "NEUTRAL"
     multiplier = SMART_DCA_MULTIPLIERS.get(normalized_level, 0.5)
     if normalized_level == "NEUTRAL":

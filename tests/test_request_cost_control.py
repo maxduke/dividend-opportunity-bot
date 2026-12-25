@@ -785,6 +785,7 @@ def test_long_history_single_flight_and_bounded_extension_and_short_cache_protec
         df.attrs.update(technical_history_days=days, price_basis="qfq", price_basis_asof="2026-12-04")
         return df
 
+    monkeypatch.setattr(data_fetcher, "TECHNICAL_HISTORY_DAYS", 550)
     monkeypatch.setattr(data_fetcher, "get_history_data", fake_get_history)
     context = SimpleNamespace(bot_data={})
 
@@ -1052,11 +1053,11 @@ def test_post_close_refreshes_intraday_cached_short_and_long_history(monkeypatch
             bot_data={
                 data_fetcher.KEY_CACHE_DATE: "2026-12-22",
                 data_fetcher.KEY_CACHE_PROVIDER: "hithink",
-                data_fetcher.KEY_HIST_CACHE: {"510300": _frame(350, 2.0, intraday_now, 550)},
+                data_fetcher.KEY_HIST_CACHE: {"510300": _frame(350, 2.0, intraday_now, data_fetcher.TECHNICAL_HISTORY_DAYS)},
                 data_fetcher.KEY_LONG_HIST_CACHE: {"510300": _frame(1100, 2.0, intraday_now, 1800)},
             }
         )
-        short_mock = AsyncMock(return_value=_frame(350, 2.1, post_close_now, 550))
+        short_mock = AsyncMock(return_value=_frame(350, 2.1, post_close_now, data_fetcher.TECHNICAL_HISTORY_DAYS))
         long_mock = AsyncMock(return_value=_frame(1100, 2.1, post_close_now, 1800))
         monkeypatch.setattr(jobs, "ENABLE_DRAWDOWN_DIAGNOSTICS", True)
         monkeypatch.setattr(jobs, "get_history_data_cached", short_mock)
@@ -1070,7 +1071,7 @@ def test_post_close_refreshes_intraday_cached_short_and_long_history(monkeypatch
             bot_data={
                 data_fetcher.KEY_CACHE_DATE: "2026-12-22",
                 data_fetcher.KEY_CACHE_PROVIDER: "hithink",
-                data_fetcher.KEY_HIST_CACHE: {"510880": _frame(350, 2.0, intraday_now, 550)},
+                data_fetcher.KEY_HIST_CACHE: {"510880": _frame(350, 2.0, intraday_now, data_fetcher.TECHNICAL_HISTORY_DAYS)},
             }
         )
         fail_fetch = AsyncMock(return_value=None)
@@ -1094,3 +1095,36 @@ def test_post_close_refreshes_intraday_cached_short_and_long_history(monkeypatch
         assert snap.ma200 is not None
     finally:
         database.db_close()
+
+
+def test_long_history_cache_reuses_fresh_1800d_short_cache_without_extra_fetch(monkeypatch):
+    from zoneinfo import ZoneInfo
+    from src import data_fetcher
+    from src.market import CHINA_CALENDAR
+
+    now = datetime(2026, 12, 4, 15, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+    dates = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2020-01-01", end_date="2026-12-04")]
+    frame = pd.DataFrame({"收盘": [1.5] * 1100}, index=pd.DatetimeIndex(dates[-1100:]))
+    frame.attrs.update(
+        technical_history_days=1800,
+        requested_history_days=1800,
+        price_basis="qfq",
+        price_basis_asof="2026-12-04",
+        provider=data_fetcher.MARKET_DATA_PROVIDER,
+        fetched_at=now.isoformat(),
+    )
+    ctx = SimpleNamespace(
+        bot_data={
+            data_fetcher.KEY_CACHE_DATE: "2026-12-04",
+            data_fetcher.KEY_CACHE_PROVIDER: data_fetcher.MARKET_DATA_PROVIDER,
+            data_fetcher.KEY_HIST_CACHE: {"515180": frame},
+            data_fetcher.KEY_LONG_HIST_CACHE: {},
+        }
+    )
+    fetch_mock = AsyncMock(side_effect=AssertionError("should reuse fresh 1800d KEY_HIST_CACHE"))
+    monkeypatch.setattr(data_fetcher, "get_history_data", fetch_mock)
+
+    result = asyncio.run(data_fetcher.get_long_history_data_cached(ctx, "515180", 1800, now))
+    assert result is frame
+    assert ctx.bot_data[data_fetcher.KEY_LONG_HIST_CACHE]["515180"] is frame
+    fetch_mock.assert_not_awaited()

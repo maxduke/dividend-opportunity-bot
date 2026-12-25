@@ -1546,3 +1546,272 @@ def test_key_drivers_valuation_completeness_and_aligned_labels():
     s_ma.long_term_score = 7.0
     d_ma = snapshot_key_drivers(s_ma) or ""
     assert "贴近均线(MA200 +1.0%)" in d_ma and "位置偏高" not in d_ma
+
+
+def test_evaluate_opportunity_computes_trend_channel_z_and_stretched_high(monkeypatch):
+    import numpy as np
+    from src import opportunity
+    from src.config import HIGH_RISK_WARNING_LABELS
+    from src.data_fetcher import RealtimeQuote
+    from src.market import CHINA_CALENDAR
+    from src.opportunity import (
+        format_briefing_overview,
+        smart_briefing_triggers,
+        snapshot_dca_action,
+        snapshot_risk_warning,
+    )
+
+    xshg_days = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2023-01-01", end_date="2026-12-15")]
+    dates = xshg_days[-600:]
+    # Gentle uptrend followed by a sharp rally so MA200 >= +10% and causal log-trend Z >= +1.0σ
+    t = np.arange(len(dates), dtype=float)
+    closes = np.exp(0.0002 * t)
+    closes[-40:] *= np.linspace(1.0, 1.22, 40)
+    hist_df = pd.DataFrame(
+        {"收盘": closes, "成交额": np.full(len(dates), 1e8)},
+        index=pd.DatetimeIndex(dates),
+    )
+    hist_df.attrs.update(
+        price_basis="qfq",
+        price_basis_asof=dates[-1].isoformat(),
+        technical_history_days=1800,
+    )
+
+    now = datetime.fromisoformat(f"{dates[-1].isoformat()}T14:50:00+08:00")
+    monkeypatch.setattr(opportunity, "_now", lambda: now)
+    monkeypatch.setattr(opportunity, "ensure_trade_days_loaded", AsyncMock())
+    val_row = {
+        "benchmark_code": "000922",
+        "valuation_date": dates[-1].isoformat(),
+        "benchmark_name": "中证红利",
+        "pe1": 7.5,
+        "pe2": 7.5,
+        "pb": 0.85,
+        "dividend_yield1": 4.8,
+        "dividend_yield2": 4.8,
+        "source": "csindex",
+    }
+    bond_row = {"yield_date": dates[-1].isoformat(), "cn10y": 1.8, "source": "chinabond"}
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=val_row))
+    monkeypatch.setattr(opportunity, "get_valuation_history", lambda *args, **kwargs: [val_row])
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond_row))
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond_row])
+
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922", min_score=60)
+    snap = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=RealtimeQuote(float(closes[-1]), now),
+            hist_df=hist_df,
+        )
+    )
+    assert snap.trend_channel_z is not None and snap.trend_channel_z >= 1.0
+    assert snap.ma200_deviation is not None and snap.ma200_deviation >= 0.10
+    assert snapshot_risk_warning(snap) == "STRETCHED_HIGH"
+    assert snapshot_dca_action(snap) == "暂停定投/等回落"
+
+    detail = format_opportunity_detail(snap)
+    assert f"对数趋势通道：Z={snap.trend_channel_z:+.2f}σ（近5年因果口径）" in detail
+    assert HIGH_RISK_WARNING_LABELS["STRETCHED_HIGH"] in detail
+
+    overview = format_briefing_overview([rule], {1: snap})
+    assert "⏸️趋势高位" in overview
+
+    # Smart briefing remains silent for STRETCHED_HIGH when below threshold & healthy
+    should_send, reasons = smart_briefing_triggers([rule], {1: snap}, now=now)
+    assert should_send is False and reasons == []
+
+
+def test_trend_channel_z_cache_isolation_chart_parity_and_raw_precision(monkeypatch):
+    import numpy as np
+    from src import opportunity
+    from src.chart_renderer import build_chart_series_for_snapshot
+    from src.data_fetcher import KEY_HIST_CACHE, KEY_LONG_HIST_CACHE, RealtimeQuote
+    from src.market import CHINA_CALENDAR
+    from src.metrics import LogTrendChannel
+    from src.opportunity import snapshot_dca_action, snapshot_risk_warning
+
+    xshg_days = [ts.date() for ts in CHINA_CALENDAR.valid_days(start_date="2019-01-01", end_date="2026-12-15")]
+    dates_1500 = xshg_days[-1500:]
+    t = np.arange(len(dates_1500), dtype=float)
+    closes = np.exp(0.0002 * t)
+    closes[:240] *= 2.8  # earlier regime that would skew an uncapped regression
+    closes[-40:] *= np.linspace(1.0, 1.22, 40)
+
+    hist_long = pd.DataFrame(
+        {"收盘": closes, "成交额": np.full(len(dates_1500), 1e8)},
+        index=pd.DatetimeIndex(dates_1500),
+    )
+    hist_long.attrs.update(
+        price_basis="qfq",
+        price_basis_asof=dates_1500[-1].isoformat(),
+        technical_history_days=1800,
+    )
+    hist_short = hist_long.iloc[-360:].copy()
+    hist_short.attrs.update(
+        price_basis="qfq",
+        price_basis_asof=dates_1500[-1].isoformat(),
+        technical_history_days=550,
+    )
+
+    now = datetime.fromisoformat(f"{dates_1500[-1].isoformat()}T14:50:00+08:00")
+    monkeypatch.setattr(opportunity, "_now", lambda: now)
+    monkeypatch.setattr(opportunity, "ensure_trade_days_loaded", AsyncMock())
+    val_row = {
+        "benchmark_code": "000922",
+        "valuation_date": dates_1500[-1].isoformat(),
+        "benchmark_name": "中证红利",
+        "pe1": 7.5,
+        "pe2": 7.5,
+        "pb": 0.85,
+        "dividend_yield1": 4.8,
+        "dividend_yield2": 4.8,
+        "source": "csindex",
+    }
+    bond_row = {"yield_date": dates_1500[-1].isoformat(), "cn10y": 1.8, "source": "chinabond"}
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=val_row))
+    monkeypatch.setattr(opportunity, "get_valuation_history", lambda *args, **kwargs: [val_row])
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond_row))
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond_row])
+    rule = _rule(id=1, asset_code="515180", benchmark_code="000922", min_score=60)
+    quote = RealtimeQuote(float(closes[-1]), now)
+
+    # 1. P2 #1: Legacy TECHNICAL_HISTORY_DAYS=550 & ENABLE_DRAWDOWN_DIAGNOSTICS=False:
+    # Viewing /opchart (populating KEY_LONG_HIST_CACHE or even KEY_HIST_CACHE with 1800d)
+    # must NOT change trend_channel_z or DCA advice.
+    monkeypatch.setattr(opportunity, "TECHNICAL_HISTORY_DAYS", 550)
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", False)
+    snap_before = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={KEY_HIST_CACHE: {"515180": hist_short}}), quote=quote, hist_df=hist_short)
+    )
+    snap_after_long_cache = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={KEY_HIST_CACHE: {"515180": hist_short}, KEY_LONG_HIST_CACHE: {"515180": hist_long}}),
+            quote=quote,
+            hist_df=hist_short,
+        )
+    )
+    snap_after_shared_cache = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={KEY_HIST_CACHE: {"515180": hist_long}}),
+            quote=quote,
+            hist_df=hist_long,
+        )
+    )
+    snap_opchart_short_plus_long = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=quote,
+            hist_df=hist_short,
+            long_hist_df=hist_long,
+        )
+    )
+    snap_opchart_long_plus_long = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=quote,
+            hist_df=hist_long,
+            long_hist_df=hist_long,
+        )
+    )
+    for snap in (
+        snap_before,
+        snap_after_long_cache,
+        snap_after_shared_cache,
+        snap_opchart_short_plus_long,
+        snap_opchart_long_plus_long,
+    ):
+        assert snap.trend_channel_z is None
+        assert snapshot_dca_action(snap) == snapshot_dca_action(snap_before)
+
+    # 2. P2 #2: On 1,500 bars inside the decision window, snapshot and chart produce the exact same Z over 1260 sessions.
+    monkeypatch.setattr(opportunity, "TECHNICAL_HISTORY_DAYS", 2500)
+    snap_1500 = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=quote, hist_df=hist_long)
+    )
+    _, channel = build_chart_series_for_snapshot(snap_1500, hist_long)
+    assert channel is not None and channel.obs_count == 1260
+    assert snap_1500.trend_channel_z == pytest.approx(channel.current_z)
+
+    # 3. P3: Raw precision (0.9996) must NOT be prematurely rounded to 1.000 before risk check.
+    fake_channel = LogTrendChannel(
+        dates=dates_1500[-600:],
+        prices=closes[-600:],
+        trend=closes[-600:],
+        upper_1=closes[-600:],
+        lower_1=closes[-600:],
+        upper_2=closes[-600:],
+        lower_2=closes[-600:],
+        current_z=0.9996,
+        annualized_growth=0.05,
+        sigma_pct=0.10,
+        start_date=dates_1500[-600],
+        end_date=dates_1500[-1],
+        obs_count=600,
+        span_years=2.4,
+    )
+    monkeypatch.setattr(opportunity, "calculate_log_trend_channel", lambda *args, **kwargs: fake_channel)
+    snap_raw = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=quote, hist_df=hist_long)
+    )
+    assert snap_raw.ma200_deviation is not None and snap_raw.ma200_deviation >= 0.10
+    assert snap_raw.trend_channel_z == pytest.approx(0.9996)
+    assert snapshot_risk_warning(snap_raw) is None
+    monkeypatch.undo()
+
+    # 4. P2 #1 (round 2): TECHNICAL_HISTORY_DAYS=550 & ENABLE_DRAWDOWN_DIAGNOSTICS=True:
+    # Briefing passing short hist_df with populated KEY_LONG_HIST_CACHE must match /opchart passing long_hist_df.
+    monkeypatch.setattr(opportunity, "_now", lambda: now)
+    monkeypatch.setattr(opportunity, "ensure_trade_days_loaded", AsyncMock())
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=val_row))
+    monkeypatch.setattr(opportunity, "get_valuation_history", lambda *args, **kwargs: [val_row])
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond_row))
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond_row])
+    monkeypatch.setattr(opportunity, "TECHNICAL_HISTORY_DAYS", 550)
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", True)
+    hist_long_fresh = hist_long.copy()
+    hist_long_fresh.attrs.update(
+        provider="akshare",
+        fetched_at=now.isoformat(),
+        technical_history_days=1800,
+    )
+    snap_briefing_dd = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={KEY_LONG_HIST_CACHE: {"515180": hist_long_fresh}}),
+            quote=quote,
+            hist_df=hist_short,
+        )
+    )
+    snap_opchart_dd = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=quote,
+            hist_df=hist_short,
+            long_hist_df=hist_long_fresh,
+        )
+    )
+    _, chart_ch_dd = build_chart_series_for_snapshot(snap_opchart_dd, hist_long_fresh)
+    assert snap_briefing_dd.trend_channel_z is not None
+    assert snap_briefing_dd.trend_channel_z == pytest.approx(snap_opchart_dd.trend_channel_z)
+    assert snapshot_dca_action(snap_briefing_dd) == snapshot_dca_action(snap_opchart_dd)
+    assert chart_ch_dd is not None
+    assert snap_opchart_dd.trend_channel_z == pytest.approx(chart_ch_dd.current_z)
+
+    # 5. P2 #2 (round 2): Custom TECHNICAL_HISTORY_DAYS=1000 & ENABLE_DRAWDOWN_DIAGNOSTICS=False:
+    # Decision and chart share the exact same 1000-calendar-day window.
+    monkeypatch.setattr(opportunity, "TECHNICAL_HISTORY_DAYS", 1000)
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", False)
+    snap_1000 = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=quote, hist_df=hist_long)
+    )
+    _, chart_ch_1000 = build_chart_series_for_snapshot(snap_1000, hist_long)
+    assert chart_ch_1000 is not None
+    assert (chart_ch_1000.end_date - chart_ch_1000.start_date).days <= 1000
+    assert snap_1000.trend_channel_z == pytest.approx(chart_ch_1000.current_z)

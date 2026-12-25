@@ -878,7 +878,7 @@ def test_load_opportunity_history_cost_control_with_drawdown_flags(monkeypatch):
     long_df = pd.DataFrame({"收盘": [1.5] * 1100}, index=pd.DatetimeIndex(dates[-1100:]))
     long_df.attrs.update(technical_history_days=1800, price_basis="qfq", price_basis_asof="2026-12-04")
     short_df = pd.DataFrame({"收盘": [1.5] * 300}, index=pd.DatetimeIndex(dates[-300:]))
-    short_df.attrs.update(technical_history_days=550, price_basis="qfq", price_basis_asof="2026-12-04")
+    short_df.attrs.update(technical_history_days=jobs.TECHNICAL_HISTORY_DAYS, price_basis="qfq", price_basis_asof="2026-12-04")
 
     # 1. Diagnostics disabled: zero calls to get_long_history_data_cached.
     long_fetch = AsyncMock(return_value=long_df)

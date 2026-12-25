@@ -263,6 +263,76 @@ def test_high_risk_warning_and_dca_recommendation():
     assert recommend_dca_action("RARE") == "3x"
 
 
+def test_stretched_high_warning_and_priority():
+    from src.metrics import assess_high_risk_warning, recommend_dca_action
+
+    assert (
+        assess_high_risk_warning(
+            valuation_score=24.0,
+            dividend_yield_percentile=0.45,
+            ma200_deviation=0.12,
+            crowding_ratio=1.1,
+            total_score=40.0,
+            trend_channel_z=1.05,
+        )
+        == "STRETCHED_HIGH"
+    )
+    assert recommend_dca_action("WATCH", risk_warning="STRETCHED_HIGH") == "暂停定投/等回落"
+
+    # Below MA200 threshold, below Z threshold, missing Z, or degraded data => None
+    assert assess_high_risk_warning(ma200_deviation=0.09, trend_channel_z=1.8) is None
+    assert assess_high_risk_warning(ma200_deviation=0.12, trend_channel_z=0.99) is None
+    assert assess_high_risk_warning(ma200_deviation=0.12, trend_channel_z=None) is None
+    assert (
+        assess_high_risk_warning(
+            ma200_deviation=0.12,
+            trend_channel_z=2.0,
+            data_quality="STALE_VALUATION",
+        )
+        is None
+    )
+
+    # Priority: OVERHEATED_HIGH > OVERVALUED_HIGH > STRETCHED_HIGH
+    assert (
+        assess_high_risk_warning(
+            valuation_score=8.0,
+            ma200_deviation=0.12,
+            crowding_ratio=1.7,
+            total_score=20.0,
+            trend_channel_z=2.0,
+        )
+        == "OVERHEATED_HIGH"
+    )
+    assert (
+        assess_high_risk_warning(
+            valuation_score=8.0,
+            ma200_deviation=0.12,
+            crowding_ratio=1.1,
+            total_score=20.0,
+            trend_channel_z=2.0,
+        )
+        == "OVERVALUED_HIGH"
+    )
+
+
+def test_log_trend_channel_caps_to_trailing_1260_sessions():
+    import numpy as np
+    from src.metrics import calculate_log_trend_channel
+
+    dates = pd.bdate_range("2019-01-02", periods=1500)
+    t = np.arange(1500, dtype=float)
+    prices = np.exp(0.0003 * t + 0.05 * np.sin(t / 40.0))
+    prices[:240] *= 2.5  # sharply different earlier regime
+    series = pd.Series(prices, index=dates)
+
+    ch_full = calculate_log_trend_channel(series)
+    ch_tail = calculate_log_trend_channel(series.iloc[-1260:])
+    assert ch_full is not None and ch_tail is not None
+    assert ch_full.obs_count == 1260
+    assert ch_full.current_z == pytest.approx(ch_tail.current_z)
+    assert ch_full.start_date == ch_tail.start_date
+
+
 def test_diagnostic_52w_position_ma200_refs_and_history_summary():
     from src.metrics import (
         calculate_52w_low,

@@ -132,15 +132,17 @@ def test_legacy_database_migration_is_non_destructive(monkeypatch, tmp_path):
         "active_model_available",
         "ma200_score",
         "drawdown_score",
+        "trend_channel_z",
     } <= snapshot_columns
     # Idempotent re-init preserves legacy rows with NULL drawdown columns.
     database.db_init()
     legacy_row = database.db_execute(
-        "SELECT drawdown_status, shadow_total_score FROM opportunity_snapshots WHERE id = 7",
+        "SELECT drawdown_status, shadow_total_score, trend_channel_z FROM opportunity_snapshots WHERE id = 7",
         fetchone=True,
     )
     assert legacy_row["drawdown_status"] is None
     assert legacy_row["shadow_total_score"] is None
+    assert legacy_row["trend_channel_z"] is None
 
 
 def test_existing_opportunity_rule_baseline_is_migrated_once(monkeypatch, tmp_path):

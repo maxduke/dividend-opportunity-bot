@@ -24,9 +24,10 @@ FROM python:3.12-slim-bookworm
 RUN groupadd --gid 10001 appuser && \
     useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser
 
-# 安装中文字体用于无头图表渲染
+# 安装中文字体用于无头图表渲染，并预生成 fontconfig 缓存
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends fonts-wqy-zenhei && \
+    apt-get install -y --no-install-recommends fontconfig fonts-wqy-zenhei && \
+    fc-cache -f && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -47,6 +48,7 @@ COPY --chown=appuser:appuser scripts/ ./scripts/
 ENV DB_FILE=/app/data/rules.db \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    XDG_CACHE_HOME=/tmp/.cache \
     NUMBA_CACHE_DIR=/tmp/numba_cache \
     MPLCONFIGDIR=/tmp/matplotlib
 

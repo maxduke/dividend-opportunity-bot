@@ -34,7 +34,6 @@ from .metrics import (
     LogTrendChannel,
     calculate_52w_high,
     calculate_52w_low,
-    calculate_log_trend_channel,
     calculate_ma,
     calculate_ma200,
     calculate_ma200_reference_prices,
@@ -46,6 +45,7 @@ from .metrics import (
 from .opportunity import (
     OpportunitySnapshot,
     _normalized_model,
+    compute_trend_channel,
     snapshot_dca_action,
     snapshot_key_drivers,
     snapshot_risk_warning,
@@ -310,7 +310,7 @@ def build_chart_series_for_snapshot(
     if not same_day_basis and confirmed_anchors == 0:
         return None, None
 
-    trend_channel = calculate_log_trend_channel(candidate)
+    trend_channel = compute_trend_channel(candidate)
     return candidate, trend_channel
 
 
@@ -366,7 +366,12 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         hint_text = f"参考定投：{dca_text}"
         hint_color = _TEXT_SECONDARY
         if risk in HIGH_RISK_WARNING_LABELS:
-            hint_text += f"  |  {'高位过热' if risk == 'OVERHEATED_HIGH' else '高位偏贵'}"
+            risk_badge = {
+                "OVERHEATED_HIGH": "高位过热",
+                "OVERVALUED_HIGH": "高位偏贵",
+                "STRETCHED_HIGH": "趋势高位",
+            }.get(risk, "高位风险")
+            hint_text += f"  |  {risk_badge}"
             hint_color = _COLOR_HIGH
         elif snapshot.crowding_level == "OVERHEATED":
             hint_text += "  |  拥挤过热（已封顶）"
@@ -600,7 +605,7 @@ def _draw_trend_panel(
             zorder=6,
         )
         fig.text(
-            0.06, 0.716, "历史不足 2 年或长历史不可用，展示近期走势与均线",
+            0.06, 0.716, "当前趋势窗口或有效历史不足，展示走势与均线",
             fontproperties=_resolve_font_properties(size=7.8),
             color=_TEXT_SECONDARY, va="center",
         )
