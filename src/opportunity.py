@@ -1333,6 +1333,41 @@ _ANOMALY_DATA_QUALITIES = frozenset(
 )
 
 
+def rule_has_model_transition(rule, snapshot: OpportunitySnapshot) -> bool:
+    """Return True when a rule has an explicit prior monitor model differing from snapshot."""
+    prev_model = _normalized_model(_row_value(rule, "last_monitor_model"))
+    if not prev_model:
+        return False
+    curr_model = _normalized_model(getattr(snapshot, "scoring_model", None), SCORING_MODEL)
+    prev_fv = _snapshot_feature_version(
+        prev_model, _row_value(rule, "last_monitor_feature_version")
+    )
+    curr_fv = _snapshot_feature_version(
+        curr_model, getattr(snapshot, "drawdown_feature_version", None)
+    )
+    return (prev_model, prev_fv) != (curr_model, curr_fv)
+
+
+def should_rebaseline_monitor_in_briefing(
+    rule,
+    snapshot: OpportunitySnapshot,
+    *,
+    intraday_monitor_enabled: bool,
+) -> bool:
+    """Reset a stale model baseline during daily briefing when intraday monitor is off."""
+    if intraday_monitor_enabled:
+        return False
+    if not rule_has_model_transition(rule, snapshot):
+        return False
+    if not snapshot_is_valid_monitor_baseline(snapshot):
+        return False
+    if snapshot.technical_price_basis != "qfq_realtime":
+        return False
+    if snapshot.data_quality in _ANOMALY_DATA_QUALITIES:
+        return False
+    return True
+
+
 def smart_briefing_triggers(ordered_rules, snapshots: dict) -> tuple[bool, list[str]]:
     """Return whether smart briefing should push and concise human-readable reasons."""
     reasons: list[str] = []
@@ -1352,11 +1387,7 @@ def smart_briefing_triggers(ordered_rules, snapshots: dict) -> tuple[bool, list[
                 f"{snap.asset_code} 数据异常/降级（{_display_label(DATA_QUALITY_LABELS, displayed_quality)}）"
             )
             continue
-        prev_model = _normalized_model(_row_value(rule, "last_monitor_model"))
-        curr_model = _normalized_model(getattr(snap, "scoring_model", None), SCORING_MODEL)
-        prev_fv = _snapshot_feature_version(prev_model, _row_value(rule, "last_monitor_feature_version"))
-        curr_fv = _snapshot_feature_version(curr_model, getattr(snap, "drawdown_feature_version", None))
-        if prev_model and (prev_model, prev_fv) != (curr_model, curr_fv):
+        if rule_has_model_transition(rule, snap):
             continue
         min_score = _float_or_none(_row_value(rule, "min_score"))
         if min_score is None:

@@ -554,8 +554,8 @@ def test_replay_uncovered_calendar_interval_conservatively_marks_stale(monkeypat
     monkeypatch.setitem(market._trade_day_cache, "first", None)
     monkeypatch.setitem(market._trade_day_cache, "last", None)
 
-    d1 = date(2027, 5, 10)  # Monday, beyond local XSHG coverage
-    d2 = date(2027, 5, 11)  # Tuesday
+    d1 = date(2028, 5, 8)  # Monday, beyond local XSHG coverage
+    d2 = date(2028, 5, 9)  # Tuesday
     prices = pd.DataFrame({"日期": [d1, d2], "收盘": [100.0, 100.0]})
     valuations = [{"valuation_date": d1, "dividend_yield2": 5.2, "pb": 0.75}]
     bonds = [{"yield_date": d1, "cn10y": 1.8, "source": "chinabond"}]
@@ -585,8 +585,8 @@ def test_replay_uncovered_calendar_interval_conservatively_marks_stale(monkeypat
     ("valuation_date", "replay_date", "provider_calls", "calendar_unavailable"),
     [
         (date(2026, 11, 30), date(2026, 12, 1), 0, False),
-        (date(2027, 5, 10), date(2027, 5, 11), 1, False),
-        (date(2027, 5, 10), date(2027, 5, 11), 1, True),
+        (date(2028, 5, 8), date(2028, 5, 9), 1, False),
+        (date(2028, 5, 8), date(2028, 5, 9), 1, True),
     ],
     ids=["local-calendar", "provider-calendar", "unavailable-calendar"],
 )

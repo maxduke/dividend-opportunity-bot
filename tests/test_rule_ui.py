@@ -656,3 +656,117 @@ def test_rule_page_has_chart_button_and_summary_shows_key_drivers(rules_db, monk
     summary_text = rule_ui.summary(s)
     assert '重点：看点：估值偏优(31/45)' in summary_text
     assert '拖累：贴近均线(MA200 +2.1%)、RSI14 57(中性)' in summary_text
+
+
+def test_smart_briefing_rebaselines_on_model_switch_and_rollback_when_intraday_disabled(rules_db, monkeypatch):
+    rules_db.execute("UPDATE opportunity_rules SET is_active=0 WHERE id=2")
+    rules_db.execute("""UPDATE opportunity_rules SET min_score=60, last_score=50,
+        last_level='WATCH', last_monitor_score=50, last_monitor_level='WATCH',
+        last_monitor_model='v2', last_monitor_feature_version=NULL WHERE id=1""")
+    rules_db.execute("UPDATE whitelist SET daily_briefing_enabled=2 WHERE user_id=9")
+    rules_db.commit()
+
+    monkeypatch.setattr(jobs, 'ENABLE_INTRADAY_MONITOR', False)
+    monkeypatch.setattr(jobs, 'is_trading_day', lambda now: True)
+    monkeypatch.setattr(jobs, 'calendar_covers', lambda day: True)
+    monkeypatch.setattr(jobs, '_fetch_all_realtime_quotes', AsyncMock(return_value=({'510301': object()}, True)))
+    monkeypatch.setattr(jobs, '_load_opportunity_history', AsyncMock(return_value={}))
+
+    def make_snap(ts, model, fv=None, score=72, level='MODERATE', quality='OK', basis='qfq_realtime'):
+        s = snapshot(rid=1, score=score)
+        s.snapshot_at = ts
+        s.scoring_model = model
+        s.drawdown_feature_version = fv
+        s.active_model_available = True if model != 'v2' else None
+        s.level = level
+        s.data_quality = quality
+        s.technical_price_basis = basis
+        s.scoring_mode = 'PERCENTILE'
+        return s
+
+    send = AsyncMock()
+    context = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send))
+
+    # Forward switch: v2 -> v2_dd_15_10_v1
+    # 1. Degraded Day 1 (STALE_VALUATION): pushes anomaly notice, must NOT reset last_monitor_model.
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
+        return_value=make_snap('2026-12-21T14:50:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', quality='STALE_VALUATION')
+    ))
+    asyncio.run(jobs.daily_briefing_job(context))
+    assert send.await_count == 1
+    assert '数据异常/降级' in send.await_args.kwargs['text']
+    row = rule_ui.owned_rule(9, 1)
+    assert (row['last_monitor_model'], row['last_monitor_feature_version'], row['last_monitor_score']) == ('v2', None, 50)
+
+    # 2. Clean Day 1: suppresses threshold push AND resets baseline in SQLite.
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
+        return_value=make_snap('2026-12-22T14:50:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', score=72, level='MODERATE')
+    ))
+    asyncio.run(jobs.daily_briefing_job(context))
+    assert send.await_count == 1
+    row = rule_ui.owned_rule(9, 1)
+    assert (row['last_monitor_model'], row['last_monitor_feature_version'], row['last_monitor_score'], row['last_monitor_level']) == (
+        'v2_dd_15_10_v1', 'dd_v1', 72, 'MODERATE'
+    )
+
+    # 3. Clean Day 2: pushes Smart Briefing threshold alert normally.
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
+        return_value=make_snap('2026-12-23T14:50:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', score=74, level='MODERATE')
+    ))
+    asyncio.run(jobs.daily_briefing_job(context))
+    assert send.await_count == 2
+    assert '达到补仓阈值' in send.await_args.kwargs['text']
+
+    # Rollback: v2_dd_15_10_v1 -> v2
+    # 4. Clean rollback Day 1: suppresses threshold push AND resets baseline back to v2.
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
+        return_value=make_snap('2026-12-24T14:50:00+08:00', 'v2', None, score=68, level='MODERATE')
+    ))
+    asyncio.run(jobs.daily_briefing_job(context))
+    assert send.await_count == 2
+    row = rule_ui.owned_rule(9, 1)
+    assert (row['last_monitor_model'], row['last_monitor_feature_version'], row['last_monitor_score'], row['last_monitor_level']) == (
+        'v2', None, 68, 'MODERATE'
+    )
+
+    # 5. Clean rollback Day 2: pushes Smart Briefing threshold alert normally.
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
+        return_value=make_snap('2026-12-25T14:50:00+08:00', 'v2', None, score=70, level='MODERATE')
+    ))
+    asyncio.run(jobs.daily_briefing_job(context))
+    assert send.await_count == 3
+    assert '达到补仓阈值' in send.await_args.kwargs['text']
+
+
+def test_briefing_does_not_rebaseline_when_intraday_monitor_enabled(rules_db, monkeypatch):
+    rules_db.execute("UPDATE opportunity_rules SET is_active=0 WHERE id=2")
+    rules_db.execute("""UPDATE opportunity_rules SET min_score=60, last_score=50,
+        last_level='WATCH', last_monitor_score=50, last_monitor_level='WATCH',
+        last_monitor_model='v2', last_monitor_feature_version=NULL WHERE id=1""")
+    rules_db.execute("UPDATE whitelist SET daily_briefing_enabled=2 WHERE user_id=9")
+    rules_db.commit()
+
+    monkeypatch.setattr(jobs, 'ENABLE_INTRADAY_MONITOR', True)
+    monkeypatch.setattr(jobs, 'is_trading_day', lambda now: True)
+    monkeypatch.setattr(jobs, 'calendar_covers', lambda day: True)
+    monkeypatch.setattr(jobs, '_fetch_all_realtime_quotes', AsyncMock(return_value=({'510301': object()}, True)))
+    monkeypatch.setattr(jobs, '_load_opportunity_history', AsyncMock(return_value={}))
+
+    switched = snapshot(rid=1, score=72)
+    switched.snapshot_at = '2026-12-22T14:50:00+08:00'
+    switched.scoring_model = 'v2_dd_15_10_v1'
+    switched.drawdown_feature_version = 'dd_v1'
+    switched.active_model_available = True
+    switched.level = 'MODERATE'
+    switched.data_quality = 'OK'
+    switched.technical_price_basis = 'qfq_realtime'
+    switched.scoring_mode = 'PERCENTILE'
+
+    send = AsyncMock()
+    context = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send))
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(return_value=switched))
+    asyncio.run(jobs.daily_briefing_job(context))
+
+    send.assert_not_awaited()
+    row = rule_ui.owned_rule(9, 1)
+    assert (row['last_monitor_model'], row['last_monitor_feature_version'], row['last_monitor_score']) == ('v2', None, 50)

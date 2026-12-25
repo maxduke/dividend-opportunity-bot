@@ -64,6 +64,7 @@ from .opportunity import (
     record_rule_alert,
     record_rule_evaluation,
     save_opportunity_snapshot,
+    should_rebaseline_monitor_in_briefing,
     should_send_opportunity_alert,
     snapshot_dca_action,
     snapshot_key_drivers,
@@ -391,8 +392,16 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
             )
             if not rule_is_current(rule):
                 continue
+            rebaseline_monitor = should_rebaseline_monitor_in_briefing(
+                rule,
+                snapshot,
+                intraday_monitor_enabled=ENABLE_INTRADAY_MONITOR,
+            )
             save_opportunity_snapshot(snapshot)
-            record_rule_evaluation(rule["id"], snapshot, now)
+            if rebaseline_monitor:
+                record_rule_evaluation(rule["id"], snapshot, now, monitor=True)
+            else:
+                record_rule_evaluation(rule["id"], snapshot, now)
             snapshots[rule["id"]] = snapshot
         except Exception as exc:
             logger.exception("每日简报计算 Opportunity Rule %s 失败: %s", rule["id"], exc)

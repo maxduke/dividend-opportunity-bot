@@ -35,6 +35,6 @@ The 6-factor orthogonal Opportunity Score (`V2`) already persists `drawdown_52w`
 - `OPPORTUNITY_ACTIVE_MODEL` defaults to `v2`; unknown or non-promotable IDs (`v2_dd_0_25_v1`) fail startup validation (`validate_config()`) without silent fallback.
 - Any future switch away from `v2` requires a research `GO` decision, at least 20 trading sessions of clean live shadow verification, and explicit operator approval.
 - When an active drawdown candidate has unavailable/invalid drawdown features, `active_model_available=False` keeps V2 visible strictly as diagnostic context while blocking candidate alerts, elevated Smart DCA, actionable ranking, and monitor baseline advancement.
-- Model/feature-version transitions (forward or rollback to `v2`) silently reset the rule's `(last_monitor_model, last_monitor_feature_version)` baseline on the next valid monitor observation and suppress initial-transition Smart Briefing triggers.
+- Model/feature-version transitions (forward or rollback to `v2`) silently reset the rule's `(last_monitor_model, last_monitor_feature_version)` baseline on the next valid monitor observation and suppress initial-transition Smart Briefing triggers. When `ENABLE_INTRADAY_MONITOR=false`, the first clean daily briefing suppresses that day's Smart Briefing threshold trigger and silently resets `(last_monitor_model, last_monitor_feature_version)` so subsequent days alert normally.
 
 
