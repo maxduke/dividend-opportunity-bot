@@ -1762,3 +1762,56 @@ def test_trend_channel_z_cache_isolation_chart_parity_and_raw_precision(monkeypa
     assert snap_raw.ma200_deviation is not None and snap_raw.ma200_deviation >= 0.10
     assert snap_raw.trend_channel_z == pytest.approx(0.9996)
     assert snapshot_risk_warning(snap_raw) is None
+    monkeypatch.undo()
+
+    # 4. P2 #1 (round 2): TECHNICAL_HISTORY_DAYS=550 & ENABLE_DRAWDOWN_DIAGNOSTICS=True:
+    # Briefing passing short hist_df with populated KEY_LONG_HIST_CACHE must match /opchart passing long_hist_df.
+    monkeypatch.setattr(opportunity, "_now", lambda: now)
+    monkeypatch.setattr(opportunity, "ensure_trade_days_loaded", AsyncMock())
+    monkeypatch.setattr(opportunity, "get_cached_valuation", AsyncMock(return_value=val_row))
+    monkeypatch.setattr(opportunity, "get_valuation_history", lambda *args, **kwargs: [val_row])
+    monkeypatch.setattr(opportunity, "get_cached_cn10y", AsyncMock(return_value=bond_row))
+    monkeypatch.setattr(opportunity, "get_bond_history", lambda *args, **kwargs: [bond_row])
+    monkeypatch.setattr(opportunity, "TECHNICAL_HISTORY_DAYS", 550)
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", True)
+    hist_long_fresh = hist_long.copy()
+    hist_long_fresh.attrs.update(
+        provider="akshare",
+        fetched_at=now.isoformat(),
+        technical_history_days=1800,
+    )
+    snap_briefing_dd = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={KEY_LONG_HIST_CACHE: {"515180": hist_long_fresh}}),
+            quote=quote,
+            hist_df=hist_short,
+        )
+    )
+    snap_opchart_dd = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=quote,
+            hist_df=hist_short,
+            long_hist_df=hist_long_fresh,
+        )
+    )
+    _, chart_ch_dd = build_chart_series_for_snapshot(snap_opchart_dd, hist_long_fresh)
+    assert snap_briefing_dd.trend_channel_z is not None
+    assert snap_briefing_dd.trend_channel_z == pytest.approx(snap_opchart_dd.trend_channel_z)
+    assert snapshot_dca_action(snap_briefing_dd) == snapshot_dca_action(snap_opchart_dd)
+    assert chart_ch_dd is not None
+    assert snap_opchart_dd.trend_channel_z == pytest.approx(chart_ch_dd.current_z)
+
+    # 5. P2 #2 (round 2): Custom TECHNICAL_HISTORY_DAYS=1000 & ENABLE_DRAWDOWN_DIAGNOSTICS=False:
+    # Decision and chart share the exact same 1000-calendar-day window.
+    monkeypatch.setattr(opportunity, "TECHNICAL_HISTORY_DAYS", 1000)
+    monkeypatch.setattr(opportunity, "ENABLE_DRAWDOWN_DIAGNOSTICS", False)
+    snap_1000 = asyncio.run(
+        evaluate_opportunity(rule, SimpleNamespace(bot_data={}), quote=quote, hist_df=hist_long)
+    )
+    _, chart_ch_1000 = build_chart_series_for_snapshot(snap_1000, hist_long)
+    assert chart_ch_1000 is not None
+    assert (chart_ch_1000.end_date - chart_ch_1000.start_date).days <= 1000
+    assert snap_1000.trend_channel_z == pytest.approx(chart_ch_1000.current_z)

@@ -34,7 +34,6 @@ from .metrics import (
     LogTrendChannel,
     calculate_52w_high,
     calculate_52w_low,
-    calculate_log_trend_channel,
     calculate_ma,
     calculate_ma200,
     calculate_ma200_reference_prices,
@@ -46,6 +45,7 @@ from .metrics import (
 from .opportunity import (
     OpportunitySnapshot,
     _normalized_model,
+    compute_trend_channel,
     snapshot_dca_action,
     snapshot_key_drivers,
     snapshot_risk_warning,
@@ -310,7 +310,7 @@ def build_chart_series_for_snapshot(
     if not same_day_basis and confirmed_anchors == 0:
         return None, None
 
-    trend_channel = calculate_log_trend_channel(candidate)
+    trend_channel = compute_trend_channel(candidate)
     return candidate, trend_channel
 
 

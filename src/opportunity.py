@@ -410,6 +410,23 @@ def _quality(
     return "OK"
 
 
+def configured_trend_window_days() -> int:
+    """Return the single calendar-day window shared by decision and chart trend channels."""
+    return (
+        max(TECHNICAL_HISTORY_DAYS, DRAWDOWN_HISTORY_DAYS)
+        if ENABLE_DRAWDOWN_DIAGNOSTICS
+        else TECHNICAL_HISTORY_DAYS
+    )
+
+
+def compute_trend_channel(closes: pd.Series):
+    """Single shared entry point for both decision Z and chart trend channel."""
+    return calculate_log_trend_channel(
+        closes,
+        max_calendar_days=configured_trend_window_days(),
+    )
+
+
 async def evaluate_opportunity(
     rule,
     context,
@@ -709,17 +726,16 @@ async def evaluate_opportunity(
     if ENABLE_DRAWDOWN_DIAGNOSTICS:
         dd_frame = long_hist_df
         if dd_frame is None:
-            if supplied_history:
+            long_cache = bot_data.get(KEY_LONG_HIST_CACHE, {})
+            cached_long = long_cache.get(pricing_code)
+            if history_cache_is_fresh(cached_long, DRAWDOWN_HISTORY_DAYS, now, is_long=True):
+                dd_frame = cached_long
+            elif supplied_history:
                 dd_frame = hist_df
             else:
-                long_cache = bot_data.get(KEY_LONG_HIST_CACHE, {})
-                cached_long = long_cache.get(pricing_code)
-                if history_cache_is_fresh(cached_long, DRAWDOWN_HISTORY_DAYS, now, is_long=True):
-                    dd_frame = cached_long
-                else:
-                    dd_frame = await get_long_history_data_cached(
-                        context, pricing_code, DRAWDOWN_HISTORY_DAYS, now
-                    )
+                dd_frame = await get_long_history_data_cached(
+                    context, pricing_code, DRAWDOWN_HISTORY_DAYS, now
+                )
 
         if not technical_basis_available:
             dd_features = DrawdownFeatures(
@@ -803,21 +819,7 @@ async def evaluate_opportunity(
                 trend_series = build_indicator_close_series(trend_frame, quote, now=now)
                 trend_closes = trend_series.closes if not trend_series.closes.empty else None
             if trend_closes is not None and not trend_closes.empty:
-                decision_days = (
-                    max(TECHNICAL_HISTORY_DAYS, DRAWDOWN_HISTORY_DAYS)
-                    if ENABLE_DRAWDOWN_DIAGNOSTICS
-                    else TECHNICAL_HISTORY_DAYS
-                )
-                parsed_idx = pd.to_datetime(trend_closes.index, errors="coerce")
-                if getattr(parsed_idx, "tz", None) is not None:
-                    parsed_idx = parsed_idx.tz_convert(SHANGHAI_TZ)
-                idx_dates = [ts.date() if pd.notna(ts) else None for ts in parsed_idx]
-                valid_dates = [d for d in idx_dates if d is not None]
-                if valid_dates:
-                    cutoff_date = max(valid_dates) - timedelta(days=decision_days)
-                    mask = [d is not None and d >= cutoff_date for d in idx_dates]
-                    trend_closes = trend_closes.loc[mask]
-                tc = calculate_log_trend_channel(trend_closes)
+                tc = compute_trend_channel(trend_closes)
                 if tc is not None:
                     trend_channel_z = float(tc.current_z)
 

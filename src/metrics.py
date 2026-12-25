@@ -167,11 +167,15 @@ def calculate_log_trend_channel(
     min_obs: int = 504,
     min_span_years: float = 2.0,
     max_sessions: Optional[int] = TREND_CHANNEL_MAX_SESSIONS,
+    max_calendar_days: Optional[int] = None,
 ) -> Optional[LogTrendChannel]:
     """Fit a log-linear OLS channel over positive finite closes; diagnostic only."""
     if closes is None or closes.empty:
         return None
     normalized = _normalize_date_series(closes)
+    if max_calendar_days is not None and max_calendar_days > 0 and not normalized.empty:
+        cutoff = normalized.index.max() - pd.Timedelta(days=int(max_calendar_days))
+        normalized = normalized.loc[normalized.index >= cutoff]
     if max_sessions is not None and max_sessions > 0 and len(normalized) > max_sessions:
         normalized = normalized.iloc[-max_sessions:]
     if len(normalized) < min_obs:
