@@ -98,7 +98,6 @@ from .scoring_config import (
     DRAWDOWN_CANDIDATE_MODELS,
     DRAWDOWN_FEATURE_VERSION,
     DRAWDOWN_SHADOW_MODEL_ID,
-    TREND_CHANNEL_MAX_SESSIONS,
 )
 from .utils import split_message
 from .valuation_fetcher import (
@@ -801,13 +800,6 @@ async def evaluate_opportunity(
             and long_hist_df.attrs.get("price_basis") == "qfq"
         ):
             trend_frame = long_hist_df
-        elif history_cache_is_fresh(
-            (cached_long := bot_data.get(KEY_LONG_HIST_CACHE, {}).get(pricing_code)),
-            DRAWDOWN_HISTORY_DAYS,
-            now,
-            is_long=True,
-        ):
-            trend_frame = cached_long
         else:
             trend_frame = hist_df
 
@@ -818,9 +810,24 @@ async def evaluate_opportunity(
                 trend_series = build_indicator_close_series(trend_frame, quote, now=now)
                 trend_closes = trend_series.closes if not trend_series.closes.empty else None
             if trend_closes is not None and not trend_closes.empty:
-                tc = calculate_log_trend_channel(trend_closes.iloc[-TREND_CHANNEL_MAX_SESSIONS:])
+                if long_hist_df is None and len(trend_closes) > 0:
+                    decision_days = (
+                        max(TECHNICAL_HISTORY_DAYS, DRAWDOWN_HISTORY_DAYS)
+                        if ENABLE_DRAWDOWN_DIAGNOSTICS
+                        else TECHNICAL_HISTORY_DAYS
+                    )
+                    parsed_idx = pd.to_datetime(trend_closes.index, errors="coerce")
+                    if getattr(parsed_idx, "tz", None) is not None:
+                        parsed_idx = parsed_idx.tz_convert(SHANGHAI_TZ)
+                    idx_dates = [ts.date() if pd.notna(ts) else None for ts in parsed_idx]
+                    valid_dates = [d for d in idx_dates if d is not None]
+                    if valid_dates:
+                        cutoff_date = max(valid_dates) - timedelta(days=decision_days)
+                        mask = [d is not None and d >= cutoff_date for d in idx_dates]
+                        trend_closes = trend_closes.loc[mask]
+                tc = calculate_log_trend_channel(trend_closes)
                 if tc is not None:
-                    trend_channel_z = round(tc.current_z, 3)
+                    trend_channel_z = float(tc.current_z)
 
     def _iso_or_none(value: Optional[date]) -> Optional[str]:
         return value.isoformat() if isinstance(value, date) else None

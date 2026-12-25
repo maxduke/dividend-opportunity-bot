@@ -315,6 +315,24 @@ def test_stretched_high_warning_and_priority():
     )
 
 
+def test_log_trend_channel_caps_to_trailing_1260_sessions():
+    import numpy as np
+    from src.metrics import calculate_log_trend_channel
+
+    dates = pd.bdate_range("2019-01-02", periods=1500)
+    t = np.arange(1500, dtype=float)
+    prices = np.exp(0.0003 * t + 0.05 * np.sin(t / 40.0))
+    prices[:240] *= 2.5  # sharply different earlier regime
+    series = pd.Series(prices, index=dates)
+
+    ch_full = calculate_log_trend_channel(series)
+    ch_tail = calculate_log_trend_channel(series.iloc[-1260:])
+    assert ch_full is not None and ch_tail is not None
+    assert ch_full.obs_count == 1260
+    assert ch_full.current_z == pytest.approx(ch_tail.current_z)
+    assert ch_full.start_date == ch_tail.start_date
+
+
 def test_diagnostic_52w_position_ma200_refs_and_history_summary():
     from src.metrics import (
         calculate_52w_low,

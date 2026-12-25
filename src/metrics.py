@@ -30,6 +30,7 @@ from .scoring_config import (
     RSI14_BUCKETS,
     SMART_DCA_MULTIPLIERS,
     SPREAD_BUCKETS,
+    TREND_CHANNEL_MAX_SESSIONS,
 )
 
 
@@ -165,11 +166,14 @@ def calculate_log_trend_channel(
     *,
     min_obs: int = 504,
     min_span_years: float = 2.0,
+    max_sessions: Optional[int] = TREND_CHANNEL_MAX_SESSIONS,
 ) -> Optional[LogTrendChannel]:
     """Fit a log-linear OLS channel over positive finite closes; diagnostic only."""
     if closes is None or closes.empty:
         return None
     normalized = _normalize_date_series(closes)
+    if max_sessions is not None and max_sessions > 0 and len(normalized) > max_sessions:
+        normalized = normalized.iloc[-max_sessions:]
     if len(normalized) < min_obs:
         return None
     dates = [ts.date() for ts in normalized.index]
