@@ -1115,6 +1115,7 @@ def record_rule_evaluation(
     now: Optional[datetime] = None,
     *,
     monitor: bool = False,
+    model_reset_date: Optional[str] = None,
 ) -> None:
     """Record the latest display result; only valid monitor runs advance the alert baseline.
 
@@ -1134,7 +1135,7 @@ def record_rule_evaluation(
         if advance_monitor
         else ""
     )
-    monitor_params = (
+    monitor_params: tuple = (
         (
             snapshot.total_score,
             snapshot.level,
@@ -1144,6 +1145,9 @@ def record_rule_evaluation(
         if advance_monitor
         else ()
     )
+    if advance_monitor and model_reset_date is not None:
+        monitor_columns += "last_monitor_model_reset_date = ?, "
+        monitor_params += (model_reset_date,)
     db_execute(
         f"""UPDATE opportunity_rules SET {monitor_columns}
             last_score = CASE WHEN {display_is_newer} THEN ? ELSE last_score END,
@@ -1368,7 +1372,35 @@ def should_rebaseline_monitor_in_briefing(
     return True
 
 
-def smart_briefing_triggers(ordered_rules, snapshots: dict) -> tuple[bool, list[str]]:
+def _effective_briefing_date(
+    snapshot: OpportunitySnapshot,
+    now: Optional[datetime] = None,
+) -> date:
+    if now is not None:
+        return (now.astimezone(SHANGHAI_TZ) if now.tzinfo else now).date()
+    parsed = _parse_datetime(getattr(snapshot, "snapshot_at", None))
+    if parsed is not None:
+        return parsed.date()
+    return _now().date()
+
+
+def rule_in_model_reset_cooldown_today(
+    rule,
+    snapshot: OpportunitySnapshot,
+    now: Optional[datetime] = None,
+) -> bool:
+    """Return True when a rule's model baseline was already reset on this Shanghai date."""
+    reset_date = _date_or_none(_row_value(rule, "last_monitor_model_reset_date"))
+    if reset_date is None:
+        return False
+    return reset_date == _effective_briefing_date(snapshot, now)
+
+
+def smart_briefing_triggers(
+    ordered_rules,
+    snapshots: dict,
+    now: Optional[datetime] = None,
+) -> tuple[bool, list[str]]:
     """Return whether smart briefing should push and concise human-readable reasons."""
     reasons: list[str] = []
     for rule in ordered_rules:
@@ -1387,7 +1419,9 @@ def smart_briefing_triggers(ordered_rules, snapshots: dict) -> tuple[bool, list[
                 f"{snap.asset_code} 数据异常/降级（{_display_label(DATA_QUALITY_LABELS, displayed_quality)}）"
             )
             continue
-        if rule_has_model_transition(rule, snap):
+        if rule_has_model_transition(rule, snap) or rule_in_model_reset_cooldown_today(
+            rule, snap, now=now
+        ):
             continue
         min_score = _float_or_none(_row_value(rule, "min_score"))
         if min_score is None:

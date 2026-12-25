@@ -662,7 +662,8 @@ def test_smart_briefing_rebaselines_on_model_switch_and_rollback_when_intraday_d
     rules_db.execute("UPDATE opportunity_rules SET is_active=0 WHERE id=2")
     rules_db.execute("""UPDATE opportunity_rules SET min_score=60, last_score=50,
         last_level='WATCH', last_monitor_score=50, last_monitor_level='WATCH',
-        last_monitor_model='v2', last_monitor_feature_version=NULL WHERE id=1""")
+        last_monitor_model='v2', last_monitor_feature_version=NULL,
+        last_monitor_model_reset_date=NULL WHERE id=1""")
     rules_db.execute("UPDATE whitelist SET daily_briefing_enabled=2 WHERE user_id=9")
     rules_db.commit()
 
@@ -671,6 +672,10 @@ def test_smart_briefing_rebaselines_on_model_switch_and_rollback_when_intraday_d
     monkeypatch.setattr(jobs, 'calendar_covers', lambda day: True)
     monkeypatch.setattr(jobs, '_fetch_all_realtime_quotes', AsyncMock(return_value=({'510301': object()}, True)))
     monkeypatch.setattr(jobs, '_load_opportunity_history', AsyncMock(return_value={}))
+
+    def set_now(ts: str):
+        fixed = datetime.fromisoformat(ts)
+        monkeypatch.setattr(jobs, 'datetime', SimpleNamespace(now=lambda tz=None: fixed))
 
     def make_snap(ts, model, fv=None, score=72, level='MODERATE', quality='OK', basis='qfq_realtime'):
         s = snapshot(rid=1, score=score)
@@ -688,7 +693,8 @@ def test_smart_briefing_rebaselines_on_model_switch_and_rollback_when_intraday_d
     context = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send))
 
     # Forward switch: v2 -> v2_dd_15_10_v1
-    # 1. Degraded Day 1 (STALE_VALUATION): pushes anomaly notice, must NOT reset last_monitor_model.
+    # 1. Degraded Day (STALE_VALUATION): pushes anomaly notice, must NOT reset model or reset date.
+    set_now('2026-12-21T14:50:00+08:00')
     monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
         return_value=make_snap('2026-12-21T14:50:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', quality='STALE_VALUATION')
     ))
@@ -696,46 +702,88 @@ def test_smart_briefing_rebaselines_on_model_switch_and_rollback_when_intraday_d
     assert send.await_count == 1
     assert '数据异常/降级' in send.await_args.kwargs['text']
     row = rule_ui.owned_rule(9, 1)
-    assert (row['last_monitor_model'], row['last_monitor_feature_version'], row['last_monitor_score']) == ('v2', None, 50)
+    assert (
+        row['last_monitor_model'], row['last_monitor_feature_version'],
+        row['last_monitor_score'], row['last_monitor_model_reset_date'],
+    ) == ('v2', None, 50, None)
 
-    # 2. Clean Day 1: suppresses threshold push AND resets baseline in SQLite.
+    # 2. Multi-briefing transition Day 10:30: suppresses threshold push AND persists reset date.
+    set_now('2026-12-22T10:30:00+08:00')
     monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
-        return_value=make_snap('2026-12-22T14:50:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', score=72, level='MODERATE')
+        return_value=make_snap('2026-12-22T10:30:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', score=72, level='MODERATE')
     ))
     asyncio.run(jobs.daily_briefing_job(context))
     assert send.await_count == 1
     row = rule_ui.owned_rule(9, 1)
-    assert (row['last_monitor_model'], row['last_monitor_feature_version'], row['last_monitor_score'], row['last_monitor_level']) == (
-        'v2_dd_15_10_v1', 'dd_v1', 72, 'MODERATE'
-    )
+    assert (
+        row['last_monitor_model'], row['last_monitor_feature_version'],
+        row['last_monitor_score'], row['last_monitor_level'], row['last_monitor_model_reset_date'],
+    ) == ('v2_dd_15_10_v1', 'dd_v1', 72, 'MODERATE', '2026-12-22')
 
-    # 3. Clean Day 2: pushes Smart Briefing threshold alert normally.
+    # 3. Same-day second briefing 14:50 (healthy, >= threshold): STILL suppresses threshold push!
+    set_now('2026-12-22T14:50:00+08:00')
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
+        return_value=make_snap('2026-12-22T14:50:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', score=74, level='MODERATE')
+    ))
+    asyncio.run(jobs.daily_briefing_job(context))
+    assert send.await_count == 1
+
+    # 4. Same-day anomaly 14:55 (STALE_VALUATION): STILL sends anomaly alert!
+    set_now('2026-12-22T14:55:00+08:00')
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
+        return_value=make_snap('2026-12-22T14:55:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', score=74, level='MODERATE', quality='STALE_VALUATION')
+    ))
+    asyncio.run(jobs.daily_briefing_job(context))
+    assert send.await_count == 2
+    assert '数据异常/降级' in send.await_args.kwargs['text']
+
+    # 5. Next trading day 14:50: pushes Smart Briefing threshold alert normally.
+    set_now('2026-12-23T14:50:00+08:00')
     monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
         return_value=make_snap('2026-12-23T14:50:00+08:00', 'v2_dd_15_10_v1', 'dd_v1', score=74, level='MODERATE')
     ))
     asyncio.run(jobs.daily_briefing_job(context))
-    assert send.await_count == 2
+    assert send.await_count == 3
     assert '达到补仓阈值' in send.await_args.kwargs['text']
 
     # Rollback: v2_dd_15_10_v1 -> v2
-    # 4. Clean rollback Day 1: suppresses threshold push AND resets baseline back to v2.
+    # 6. Rollback transition Day 10:30: suppresses push AND persists reset date.
+    set_now('2026-12-24T10:30:00+08:00')
     monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
-        return_value=make_snap('2026-12-24T14:50:00+08:00', 'v2', None, score=68, level='MODERATE')
+        return_value=make_snap('2026-12-24T10:30:00+08:00', 'v2', None, score=68, level='MODERATE')
     ))
     asyncio.run(jobs.daily_briefing_job(context))
-    assert send.await_count == 2
+    assert send.await_count == 3
     row = rule_ui.owned_rule(9, 1)
-    assert (row['last_monitor_model'], row['last_monitor_feature_version'], row['last_monitor_score'], row['last_monitor_level']) == (
-        'v2', None, 68, 'MODERATE'
-    )
+    assert (
+        row['last_monitor_model'], row['last_monitor_feature_version'],
+        row['last_monitor_score'], row['last_monitor_level'], row['last_monitor_model_reset_date'],
+    ) == ('v2', None, 68, 'MODERATE', '2026-12-24')
 
-    # 5. Clean rollback Day 2: pushes Smart Briefing threshold alert normally.
+    # 7. Same-day second briefing after rollback 14:50: STILL suppresses threshold push!
+    set_now('2026-12-24T14:50:00+08:00')
+    monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
+        return_value=make_snap('2026-12-24T14:50:00+08:00', 'v2', None, score=70, level='MODERATE')
+    ))
+    asyncio.run(jobs.daily_briefing_job(context))
+    assert send.await_count == 3
+
+    # 8. Next trading day after rollback 14:50: pushes Smart Briefing threshold alert normally.
+    set_now('2026-12-25T14:50:00+08:00')
     monkeypatch.setattr(jobs, 'evaluate_opportunity', AsyncMock(
         return_value=make_snap('2026-12-25T14:50:00+08:00', 'v2', None, score=70, level='MODERATE')
     ))
     asyncio.run(jobs.daily_briefing_job(context))
-    assert send.await_count == 3
+    assert send.await_count == 4
     assert '达到补仓阈值' in send.await_args.kwargs['text']
+
+    # 9. Explicit /opon resume clears last_monitor_model_reset_date.
+    rules_db.execute("UPDATE opportunity_rules SET is_active=0, last_monitor_model_reset_date='2026-12-25' WHERE id=1")
+    rules_db.commit()
+    resumed_snap = make_snap('2026-12-25T15:00:00+08:00', 'v2', None, score=70, level='MODERATE')
+    monkeypatch.setattr(handlers, 'evaluate_opportunity', AsyncMock(return_value=resumed_snap))
+    asyncio.run(handlers.set_rule_active(rule_ui.owned_rule(9, 1), 9, context, True))
+    assert rule_ui.owned_rule(9, 1)['last_monitor_model_reset_date'] is None
 
 
 def test_briefing_does_not_rebaseline_when_intraday_monitor_enabled(rules_db, monkeypatch):

@@ -166,6 +166,7 @@ def test_existing_opportunity_rule_baseline_is_migrated_once(monkeypatch, tmp_pa
     assert (row["last_score"], row["last_level"]) == (65, "MODERATE")
     assert (row["last_monitor_score"], row["last_monitor_level"]) == (65, "MODERATE")
     assert row["last_monitor_model"] is None
+    assert row["last_monitor_model_reset_date"] is None
     assert row["last_observed_at"] is None
 
     database.db_execute("UPDATE opportunity_rules SET last_score = 75, last_level = 'STRONG' WHERE id = 1")
@@ -202,6 +203,7 @@ def test_pre_v2_opportunity_rule_with_monitor_columns_migrates_null_monitor_mode
     row = database.db_execute("SELECT * FROM opportunity_rules WHERE id = 1", fetchone=True)
     assert (row["last_monitor_score"], row["last_monitor_level"]) == (52, "WATCH")
     assert row["last_monitor_model"] is None
+    assert row["last_monitor_model_reset_date"] is None
 
     # Idempotent re-init keeps NULL until the first valid intraday v2 evaluation resets it.
     database.db_init()
