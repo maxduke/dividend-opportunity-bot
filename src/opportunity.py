@@ -779,29 +779,22 @@ async def evaluate_opportunity(
 
     trend_channel_z: Optional[float] = None
     if technical_basis_available:
-        trend_frame = None
-        if (
-            ENABLE_DRAWDOWN_DIAGNOSTICS
-            and dd_frame is not None
-            and not dd_frame.empty
-            and "收盘" in dd_frame.columns
-            and dd_frame.attrs.get("price_basis") == "qfq"
-            and (
-                long_hist_df is not None
-                or supplied_history
-                or history_dates_are_current(dd_frame, now)
+        trend_frame = (
+            dd_frame
+            if (
+                ENABLE_DRAWDOWN_DIAGNOSTICS
+                and dd_frame is not None
+                and not dd_frame.empty
+                and "收盘" in dd_frame.columns
+                and dd_frame.attrs.get("price_basis") == "qfq"
+                and (
+                    long_hist_df is not None
+                    or supplied_history
+                    or history_dates_are_current(dd_frame, now)
+                )
             )
-        ):
-            trend_frame = dd_frame
-        elif (
-            long_hist_df is not None
-            and not long_hist_df.empty
-            and "收盘" in long_hist_df.columns
-            and long_hist_df.attrs.get("price_basis") == "qfq"
-        ):
-            trend_frame = long_hist_df
-        else:
-            trend_frame = hist_df
+            else hist_df
+        )
 
         if trend_frame is not None:
             if trend_frame is hist_df:
@@ -810,21 +803,20 @@ async def evaluate_opportunity(
                 trend_series = build_indicator_close_series(trend_frame, quote, now=now)
                 trend_closes = trend_series.closes if not trend_series.closes.empty else None
             if trend_closes is not None and not trend_closes.empty:
-                if long_hist_df is None and len(trend_closes) > 0:
-                    decision_days = (
-                        max(TECHNICAL_HISTORY_DAYS, DRAWDOWN_HISTORY_DAYS)
-                        if ENABLE_DRAWDOWN_DIAGNOSTICS
-                        else TECHNICAL_HISTORY_DAYS
-                    )
-                    parsed_idx = pd.to_datetime(trend_closes.index, errors="coerce")
-                    if getattr(parsed_idx, "tz", None) is not None:
-                        parsed_idx = parsed_idx.tz_convert(SHANGHAI_TZ)
-                    idx_dates = [ts.date() if pd.notna(ts) else None for ts in parsed_idx]
-                    valid_dates = [d for d in idx_dates if d is not None]
-                    if valid_dates:
-                        cutoff_date = max(valid_dates) - timedelta(days=decision_days)
-                        mask = [d is not None and d >= cutoff_date for d in idx_dates]
-                        trend_closes = trend_closes.loc[mask]
+                decision_days = (
+                    max(TECHNICAL_HISTORY_DAYS, DRAWDOWN_HISTORY_DAYS)
+                    if ENABLE_DRAWDOWN_DIAGNOSTICS
+                    else TECHNICAL_HISTORY_DAYS
+                )
+                parsed_idx = pd.to_datetime(trend_closes.index, errors="coerce")
+                if getattr(parsed_idx, "tz", None) is not None:
+                    parsed_idx = parsed_idx.tz_convert(SHANGHAI_TZ)
+                idx_dates = [ts.date() if pd.notna(ts) else None for ts in parsed_idx]
+                valid_dates = [d for d in idx_dates if d is not None]
+                if valid_dates:
+                    cutoff_date = max(valid_dates) - timedelta(days=decision_days)
+                    mask = [d is not None and d >= cutoff_date for d in idx_dates]
+                    trend_closes = trend_closes.loc[mask]
                 tc = calculate_log_trend_channel(trend_closes)
                 if tc is not None:
                     trend_channel_z = float(tc.current_z)

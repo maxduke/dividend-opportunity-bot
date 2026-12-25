@@ -1701,7 +1701,31 @@ def test_trend_channel_z_cache_isolation_chart_parity_and_raw_precision(monkeypa
             hist_df=hist_long,
         )
     )
-    for snap in (snap_before, snap_after_long_cache, snap_after_shared_cache):
+    snap_opchart_short_plus_long = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=quote,
+            hist_df=hist_short,
+            long_hist_df=hist_long,
+        )
+    )
+    snap_opchart_long_plus_long = asyncio.run(
+        evaluate_opportunity(
+            rule,
+            SimpleNamespace(bot_data={}),
+            quote=quote,
+            hist_df=hist_long,
+            long_hist_df=hist_long,
+        )
+    )
+    for snap in (
+        snap_before,
+        snap_after_long_cache,
+        snap_after_shared_cache,
+        snap_opchart_short_plus_long,
+        snap_opchart_long_plus_long,
+    ):
         assert snap.trend_channel_z is None
         assert snapshot_dca_action(snap) == snapshot_dca_action(snap_before)
 
