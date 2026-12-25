@@ -13,7 +13,65 @@ import pandas_market_calendars as mcal
 from .config import AKSHARE_CALL_TIMEOUT_SECONDS
 from .provider_calls import run_provider_call
 
-CHINA_CALENDAR = mcal.get_calendar("XSHG")
+# Official SSE/SZSE weekday closures beyond upstream calendar coverage (上证函〔2026〕4229号).
+# Weekends are already excluded by the XSHG weekmask ("Mon Tue Wed Thu Fri").
+_SUPPLEMENTAL_XSHG_HOLIDAYS = (
+    # 2027 元旦 (Jan 1 Fri - Jan 3 Sun)
+    "2027-01-01",
+    # 2027 春节 (Feb 5 Fri - Feb 13 Sat)
+    "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
+    # 2027 清明节 (Apr 3 Sat - Apr 5 Mon)
+    "2027-04-05",
+    # 2027 劳动节 (May 1 Sat - May 5 Wed)
+    "2027-05-03", "2027-05-04", "2027-05-05",
+    # 2027 端午节 (Jun 9 Wed)
+    "2027-06-09",
+    # 2027 中秋节 (Sep 15 Wed)
+    "2027-09-15",
+    # 2027 国庆节 (Oct 1 Fri - Oct 7 Thu)
+    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
+)
+
+
+class _ExtendedXSHGCalendar:
+    """Wrap XSHG calendar with supplemental holidays for years past upstream coverage."""
+
+    def __init__(self, base_calendar, supplemental_holidays):
+        self._base = base_calendar
+        base_holidays = pd.DatetimeIndex(base_calendar.adhoc_holidays)
+        base_max_year = int(base_holidays.max().year) if len(base_holidays) else 0
+        extra_dates = [
+            ts for ts in (pd.Timestamp(d) for d in supplemental_holidays)
+            if ts.year > base_max_year
+        ]
+        if extra_dates:
+            self._adhoc_holidays = base_holidays.union(pd.DatetimeIndex(extra_dates)).sort_values()
+            self._custom_bday = pd.tseries.offsets.CustomBusinessDay(
+                holidays=self._adhoc_holidays,
+                calendar=base_calendar.regular_holidays,
+                weekmask=base_calendar.weekmask,
+            )
+        else:
+            self._adhoc_holidays = base_holidays
+            self._custom_bday = None
+
+    @property
+    def adhoc_holidays(self) -> pd.DatetimeIndex:
+        return self._adhoc_holidays
+
+    def holidays(self):
+        return self._custom_bday if self._custom_bday is not None else self._base.holidays()
+
+    def valid_days(self, start_date, end_date, tz="UTC") -> pd.DatetimeIndex:
+        if self._custom_bday is None:
+            return self._base.valid_days(start_date=start_date, end_date=end_date, tz=tz)
+        return pd.date_range(start_date, end_date, freq=self._custom_bday, normalize=True, tz=tz)
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+CHINA_CALENDAR = _ExtendedXSHGCalendar(mcal.get_calendar("XSHG"), _SUPPLEMENTAL_XSHG_HOLIDAYS)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 logger = logging.getLogger(__name__)
 

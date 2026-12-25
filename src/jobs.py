@@ -63,7 +63,9 @@ from .opportunity import (
     format_opportunity_alert,
     record_rule_alert,
     record_rule_evaluation,
+    rule_has_model_transition,
     save_opportunity_snapshot,
+    should_rebaseline_monitor_in_briefing,
     should_send_opportunity_alert,
     snapshot_dca_action,
     snapshot_key_drivers,
@@ -305,7 +307,13 @@ async def _evaluate_opportunity_rules(context, rules, quotes, history, now):
                 continue
             if snapshot_should_persist(rule["id"], snapshot, alert_sent=sent):
                 save_opportunity_snapshot(snapshot, alert_sent=sent)
-            record_rule_evaluation(rule["id"], snapshot, now, monitor=True)
+            if rule_has_model_transition(rule, snapshot):
+                reset_date = (now.astimezone(SHANGHAI_TZ) if now.tzinfo else now).date().isoformat()
+                record_rule_evaluation(
+                    rule["id"], snapshot, now, monitor=True, model_reset_date=reset_date
+                )
+            else:
+                record_rule_evaluation(rule["id"], snapshot, now, monitor=True)
             if sent:
                 record_rule_alert(rule["id"], snapshot, now)
                 logger.info("[OPPORTUNITY] 已发送告警 rule=%s reason=%s", rule["id"], reason)
@@ -367,6 +375,7 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
         logger.warning("每日简报实时行情不可用，将尝试历史收盘与估值数据。")
     history = await _load_opportunity_history(context, codes, now)
 
+    briefing_date = (now.astimezone(SHANGHAI_TZ) if now.tzinfo else now).date().isoformat()
     snapshots = {}
     for rule in rules:
         pricing_code = resolve_pricing_asset_code(rule)
@@ -391,8 +400,22 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
             )
             if not rule_is_current(rule):
                 continue
+            rebaseline_monitor = should_rebaseline_monitor_in_briefing(
+                rule,
+                snapshot,
+                intraday_monitor_enabled=ENABLE_INTRADAY_MONITOR,
+            )
             save_opportunity_snapshot(snapshot)
-            record_rule_evaluation(rule["id"], snapshot, now)
+            if rebaseline_monitor:
+                record_rule_evaluation(
+                    rule["id"],
+                    snapshot,
+                    now,
+                    monitor=True,
+                    model_reset_date=briefing_date,
+                )
+            else:
+                record_rule_evaluation(rule["id"], snapshot, now)
             snapshots[rule["id"]] = snapshot
         except Exception as exc:
             logger.exception("每日简报计算 Opportunity Rule %s 失败: %s", rule["id"], exc)
@@ -406,7 +429,7 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
         ordered_rules = sort_briefing_rules(user_rules, snapshots)
         mode = user_modes.get(user_id, BRIEFING_DAILY)
         if mode == BRIEFING_SMART:
-            should_send, reasons = smart_briefing_triggers(ordered_rules, snapshots)
+            should_send, reasons = smart_briefing_triggers(ordered_rules, snapshots, now=now)
             if not should_send:
                 logger.info("静默巡检完成（用户 %s）：未达阈值且数据正常，今日不推送。", user_id)
                 continue

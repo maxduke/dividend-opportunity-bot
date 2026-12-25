@@ -693,6 +693,7 @@ async def set_rule_active(rule, user_id, context, active, work=None):
             SET is_active = 1, revision = revision + 1, last_score = ?, last_level = ?,
                 last_observed_at = ?, last_monitor_score = ?, last_monitor_level = ?,
                 last_monitor_model = ?, last_monitor_feature_version = ?,
+                last_monitor_model_reset_date = NULL,
                 last_alert_score = NULL, last_alert_level = NULL, last_alert_at = NULL,
                 updated_at = ?
             WHERE id = ? AND user_id = ?

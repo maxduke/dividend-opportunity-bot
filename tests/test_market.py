@@ -221,6 +221,7 @@ def test_successful_load_that_misses_today_retries_the_same_day(monkeypatch):
     tz = ZoneInfo("Asia/Shanghai")
     now = datetime(2027, 1, 4, 9, tzinfo=tz)
     cache = _empty_calendar_cache()
+    monkeypatch.setattr(market, "LOCAL_CALENDAR_COVERAGE_END", date(2026, 12, 31))
     monkeypatch.setattr(market, "_trade_day_cache", cache)
 
     market._record_calendar_load({date(2026, 12, 31)}, now, now.date())
@@ -272,3 +273,57 @@ def test_failed_shielded_calendar_task_is_replaced_on_next_retry(monkeypatch):
     asyncio.run(exercise())
     assert attempts == 2
     assert market._trade_day_cache["days"] == {check_date.date()}
+
+
+def test_local_xshg_calendar_covers_official_2027_schedule_offline(monkeypatch):
+    provider = Mock(side_effect=AssertionError("provider should not be called for 2027"))
+    monkeypatch.setattr(market, "_load_trade_days_from_ak", provider)
+    tz = ZoneInfo("Asia/Shanghai")
+
+    assert market.LOCAL_CALENDAR_COVERAGE_END >= date(2027, 12, 31)
+    assert market.calendar_covers(date(2027, 1, 4))
+
+    holidays_2027 = [
+        date(2027, 1, 1),
+        date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9), date(2027, 2, 10),
+        date(2027, 2, 11), date(2027, 2, 12),
+        date(2027, 4, 5),
+        date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),
+        date(2027, 6, 9),
+        date(2027, 9, 15),
+        date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5),
+        date(2027, 10, 6), date(2027, 10, 7),
+    ]
+    for d in holidays_2027:
+        assert market.is_trading_day(datetime(d.year, d.month, d.day, 14, 50, tzinfo=tz)) is False
+
+    reopen_days = [
+        date(2027, 1, 4), date(2027, 2, 15), date(2027, 4, 6),
+        date(2027, 5, 6), date(2027, 6, 10), date(2027, 9, 16), date(2027, 10, 8),
+    ]
+    for d in reopen_days:
+        assert market.is_trading_day(datetime(d.year, d.month, d.day, 14, 50, tzinfo=tz)) is True
+
+    valid_2027 = market.CHINA_CALENDAR.valid_days(start_date="2027-01-01", end_date="2027-12-31")
+    assert len(valid_2027) == 243
+    assert market.trading_sessions_elapsed(date(2026, 12, 31), date(2027, 1, 4)) == 1
+    assert market.trading_sessions_elapsed(date(2027, 9, 30), date(2027, 10, 8)) == 1
+    provider.assert_not_called()
+
+
+def test_extended_xshg_calendar_yields_to_upstream_when_year_covered():
+    import pandas as pd
+    from types import SimpleNamespace
+
+    upstream_holidays = pd.DatetimeIndex(["2026-10-01", "2027-10-01"])
+    base_cal = SimpleNamespace(
+        adhoc_holidays=upstream_holidays,
+        regular_holidays=None,
+        weekmask="Mon Tue Wed Thu Fri",
+        holidays=lambda: "upstream-holidays",
+        valid_days=lambda start_date, end_date, tz="UTC": "upstream-valid-days",
+    )
+    wrapped = market._ExtendedXSHGCalendar(base_cal, ("2027-01-01", "2027-02-05"))
+    assert list(wrapped.adhoc_holidays) == list(upstream_holidays)
+    assert wrapped.holidays() == "upstream-holidays"
+    assert wrapped.valid_days("2027-01-01", "2027-01-10") == "upstream-valid-days"
