@@ -28,6 +28,8 @@ _EXPECTED_KWARGS: dict[str, tuple[str, ...]] = {
     "index_zh_daily_sina": ("symbol",),
     "index_value_csindex": ("symbol",),
     "index_hist_csindex": ("symbol", "start_date", "end_date"),
+    "stock_zh_a_hist_tx": ("symbol", "start_date", "end_date", "adjust"),
+    "fund_etf_dividend_sina": ("symbol",),
     "calendar_trade_date_hist_sina": (),
     "fund_etf_hist_em": ("symbol", "period", "start_date", "end_date", "adjust"),
     "fund_etf_hist_sina": ("symbol",),

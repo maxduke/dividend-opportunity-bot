@@ -68,3 +68,17 @@
 .venv/bin/python scripts/replay_v3.py --download-prices
 .venv/bin/python scripts/replay_v3.py
 ```
+
+### 单独重建市场输入与除息核对表
+
+常规回放直接读本目录已归档的 market.csv，无需下载除息数据。以下命令在仓库根目录执行，结果先写入临时文件以便与归档比较。
+
+```bash
+.venv/bin/python scripts/prepare_v3_inputs.py market --out /tmp/market.csv
+.venv/bin/python scripts/prepare_v3_inputs.py ex_dividend --out /tmp/ex_dividend.csv
+cmp /tmp/market.csv research/results/20261231_v3/market.csv
+cmp /tmp/ex_dividend.csv research/results/20261231_v3/ex_dividend.csv
+```
+
+* market 依赖未入库的 2026-12-07 原始缓存 research/data/20261207_public/cn10y.csv 和 valuations/000922.csv，以及 research/data/p01/yields.csv。只取中债国债收益率曲线的 10 年列，重叠日期以后一次下载为准。按日期并入 PB，保留空值。缺少早期缓存时可直接使用归档的 market.csv，不能仅靠当前滚动窗口还原历史快照。
+* ex_dividend 使用前述 download() 生成的 research/data/p01 下的 ETF 原始日线，另在线取腾讯前复权日线和新浪累计分红。逐笔核对每只 ETF 的 485 个交易日，误差大于 0.0005 元即停止，仅输出累计分红增加的日期。此核对以 2026-12-31 为复权锚点。若上游因后续分红重述前复权序列，需要使用原时点行情才能精确复现。
