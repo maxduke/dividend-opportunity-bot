@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Optional
@@ -201,6 +202,12 @@ class OpportunitySnapshot:
     ma200_score: Optional[float] = None
     drawdown_score: Optional[float] = None
     trend_channel_z: Optional[float] = None
+    # Transient evidence from this evaluation, never inferred from a saved date alone.
+    confirmed_close: bool = False
+
+    @property
+    def has_pb(self) -> bool:
+        return self.pb is not None and math.isfinite(self.pb) and self.pb > 0
 
 
 def _now() -> datetime:
@@ -261,7 +268,7 @@ def _valuation_changes(previous, current):
     spread = current.spread_score - old_spread
     pb = current.valuation_score - old_val - dy - spread
     old_pb = (_float_or_none(_row_value(previous, "pb")) or 0) > 0
-    new_pb = (current.pb or 0) > 0
+    new_pb = current.has_pb
     label = "PB"
     if old_pb != new_pb:
         label = "PB补齐" if new_pb else "PB缺失"
@@ -951,6 +958,7 @@ async def evaluate_opportunity(
         cn10y_source=cn10y_source,
         technical_price_date=technical_price_date,
         technical_price_basis=technical_price_basis,
+        confirmed_close=technical_price_basis == "qfq_history_close" and not indicator_series.degraded,
         pricing_asset_code=pricing_code,
         scoring_model=scoring_model_used,
         dividend_bond_ratio=dividend_bond_ratio,
@@ -1282,7 +1290,11 @@ def drawdown_tier(dd: float) -> int:
 def drawdown_targets(snapshot: OpportunitySnapshot) -> dict[int, float]:
     high = getattr(snapshot, "high_52w", None)
     dd = getattr(snapshot, "drawdown_52w", None)
-    if not high or dd is None or snapshot.technical_price_basis == "unavailable":
+    if (
+        high is None or not math.isfinite(high) or high <= 0
+        or dd is None or not 0 <= dd < 1
+        or snapshot.technical_price_basis == "unavailable"
+    ):
         return {}
     return {t: high * (1 - t / 100) for t in DRAWDOWN_TIERS}
 
@@ -1372,8 +1384,7 @@ def should_send_opportunity_alert(
 def _snapshot_valuation_components_complete(snapshot: OpportunitySnapshot) -> bool:
     dy = _float_or_none(snapshot.dividend_yield_used)
     cn10y = _float_or_none(snapshot.cn10y)
-    pb = _float_or_none(snapshot.pb)
-    return dy is not None and cn10y is not None and pb is not None and pb > 0
+    return dy is not None and cn10y is not None and snapshot.has_pb
 
 
 def snapshot_risk_warning(snapshot: OpportunitySnapshot) -> Optional[str]:
@@ -1481,6 +1492,14 @@ def rule_has_model_transition(rule, snapshot: OpportunitySnapshot) -> bool:
     return (prev_model, prev_fv) != (curr_model, curr_fv)
 
 
+def confirmed_briefing_close(snapshot: OpportunitySnapshot, now: Optional[datetime] = None) -> bool:
+    return (
+        snapshot.technical_price_basis == "qfq_history_close"
+        and snapshot.confirmed_close
+        and snapshot.technical_price_date == _effective_briefing_date(snapshot, now).isoformat()
+    )
+
+
 def should_rebaseline_monitor_in_briefing(
     rule,
     snapshot: OpportunitySnapshot,
@@ -1494,7 +1513,7 @@ def should_rebaseline_monitor_in_briefing(
         return False
     if not snapshot_is_valid_monitor_baseline(snapshot):
         return False
-    if snapshot.technical_price_basis != "qfq_realtime":
+    if snapshot.technical_price_basis != "qfq_realtime" and not confirmed_briefing_close(snapshot):
         return False
     if snapshot.data_quality in _ANOMALY_DATA_QUALITIES:
         return False
@@ -1529,9 +1548,8 @@ def briefing_drawdown_change(rule, snapshot: OpportunitySnapshot, now: Optional[
     """Positive = newly reached tier; zero = rearmed; None = no state change."""
     dd = snapshot.drawdown_52w
     if (
-        dd is None
-        or not snapshot.high_52w
-        or snapshot.technical_price_basis != "qfq_realtime"
+        not drawdown_targets(snapshot)
+        or (snapshot.technical_price_basis != "qfq_realtime" and not confirmed_briefing_close(snapshot, now))
         or snapshot.technical_price_date != _effective_briefing_date(snapshot, now).isoformat()
         or snapshot.data_quality not in VALID_ADVICE_DATA_QUALITIES
         or snapshot.scoring_mode == "NONE"
@@ -1564,10 +1582,11 @@ def smart_briefing_triggers(
         if getattr(snap, "active_model_available", None) is False:
             reasons.append(f"{snap.asset_code} 候选模型回撤数据不可用（降级）")
             continue
-        if snap.technical_price_basis == "qfq_history_close":
+        confirmed = confirmed_briefing_close(snap, now)
+        if snap.technical_price_basis == "qfq_history_close" and not confirmed:
             reasons.append(f"{snap.asset_code} 数据异常/降级（仅有历史收盘价）")
             continue
-        if snap.technical_price_basis != "qfq_realtime" or snap.data_quality in _ANOMALY_DATA_QUALITIES:
+        if (snap.technical_price_basis != "qfq_realtime" and not confirmed) or snap.data_quality in _ANOMALY_DATA_QUALITIES:
             displayed_quality = (
                 "DEGRADED" if snap.technical_price_basis == "unavailable" else snap.data_quality
             )
@@ -1868,9 +1887,9 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     else:
         pe_val = pe2 if pe2 is not None else pe1
         pe_part = f"PE：{f(pe_val, 2)}"
-    pe_pb_line = f"{pe_part} · PB：{f(snapshot.pb, 2)}\n" if snapshot.pb is not None else f"{pe_part}\n"
+    pe_pb_line = f"{pe_part} · PB：{f(snapshot.pb, 2)}\n" if snapshot.has_pb else f"{pe_part}\n"
 
-    if snapshot.valuation_source == "csindex" and snapshot.pb is not None:
+    if snapshot.valuation_source == "csindex" and snapshot.has_pb:
         pe_pb_line += "PB 可含 ETF 持仓估算\n"
 
     mode_label = _display_label(SCORING_MODE_LABELS, snapshot.scoring_mode)
@@ -1982,17 +2001,11 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         else ""
     )
     ma_refs = calculate_ma200_reference_prices(snapshot.ma200)
-    if ma_refs is not None:
-        ref_parts = [
-            f"MA200 {ma_refs['ma200']:.3f}",
-            f"-5% {ma_refs['minus_5']:.3f}",
-            f"-10% {ma_refs['minus_10']:.3f}",
-        ]
-        if snapshot.ma200_deviation is not None and snapshot.ma200_deviation >= 0.05:
-            ref_parts.append(f"+10%警戒 {ma_refs['plus_10']:.3f}")
-        ref_prices_line = f"参考价位：{' | '.join(ref_parts)}\n"
-    else:
-        ref_prices_line = ""
+    ref_prices_line = (
+        f"MA200 +10%警戒 {ma_refs['plus_10']:.3f}\n"
+        if ma_refs and snapshot.ma200_deviation is not None and snapshot.ma200_deviation >= 0.05
+        else ""
+    )
     trend_z_line = (
         f"对数趋势通道：Z={snapshot.trend_channel_z:+.2f}σ（近5年因果口径）\n"
         if snapshot.trend_channel_z is not None
@@ -2022,8 +2035,8 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"{price_lines}"
         f"{ma_line}"
         f"{position_52w_line}"
-        f"{format_drawdown_targets(snapshot)}"
         f"{ref_prices_line}"
+        f"{format_drawdown_targets(snapshot)}"
         f"{trend_z_line}\n"
         f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / 20 · 🌊 <b>拥挤风控</b> {snapshot.crowding_score:.0f} / 10\n"
         f"RSI14：{f(snapshot.rsi14, 2)}\n"
@@ -2040,7 +2053,7 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     )
 
 
-def valuation_origin(snapshot: OpportunitySnapshot) -> str:
+def valuation_origin(snapshot: OpportunitySnapshot, *, show_pb: bool = False) -> str:
     """Only the row source is stored. A CSI row can include a separately supplied PB."""
     source = getattr(snapshot, "valuation_source", None)
     if source == "etf_holdings":
@@ -2048,7 +2061,7 @@ def valuation_origin(snapshot: OpportunitySnapshot) -> str:
     if source == "csv_import":
         return "估值来自本地导入\n"
     if source == "csindex":
-        pb = " · PB 可含 ETF 持仓估算" if snapshot.pb is not None else ""
+        pb = " · PB 可含 ETF 持仓估算" if show_pb and snapshot.has_pb else ""
         return f"中证指数{CSI_DIVIDEND_YIELD_FIELD}{pb}\n"
     return ""
 
@@ -2063,7 +2076,7 @@ def format_yield_summary(snapshot: OpportunitySnapshot) -> str:
 
 
 def format_metric_lines(snapshot: OpportunitySnapshot) -> list[str]:
-    """Key metrics shared by the compact alert and the daily briefing."""
+    """Metrics for the compact automatic alert."""
     def f(value, digits, suffix="", scale=1):
         return "暂无" if value is None else f"{float(value) * scale:.{digits}f}{suffix}"
 
@@ -2071,9 +2084,9 @@ def format_metric_lines(snapshot: OpportunitySnapshot) -> list[str]:
         f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}",
         f"股息率—国债利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}",
     ]
-    if origin := valuation_origin(snapshot):
+    if origin := valuation_origin(snapshot, show_pb=True):
         lines.append(origin.rstrip())
-    if snapshot.pb is not None and snapshot.pb > 0:
+    if snapshot.has_pb:
         lines.append(f"PB：{f(snapshot.pb, 2)}")
     elif snapshot.dividend_yield_used is not None:
         lines.append("PB 缺失，估值中该项计 0 分")

@@ -778,12 +778,13 @@ def test_smart_briefing_rebaselines_on_model_switch_and_rollback_when_intraday_d
     assert '达到补仓阈值' in send.await_args.kwargs['text']
 
     # 9. Explicit /opon resume clears last_monitor_model_reset_date.
-    rules_db.execute("UPDATE opportunity_rules SET is_active=0, last_monitor_model_reset_date='2026-12-25' WHERE id=1")
+    rules_db.execute("UPDATE opportunity_rules SET is_active=0, last_drawdown_tier=12, last_monitor_model_reset_date='2026-12-25' WHERE id=1")
     rules_db.commit()
     resumed_snap = make_snap('2026-12-25T15:00:00+08:00', 'v2', None, score=70, level='MODERATE')
     monkeypatch.setattr(handlers, 'evaluate_opportunity', AsyncMock(return_value=resumed_snap))
     asyncio.run(handlers.set_rule_active(rule_ui.owned_rule(9, 1), 9, context, True))
     assert rule_ui.owned_rule(9, 1)['last_monitor_model_reset_date'] is None
+    assert rule_ui.owned_rule(9, 1)['last_drawdown_tier'] is None
 
 
 def test_briefing_does_not_rebaseline_when_intraday_monitor_enabled(rules_db, monkeypatch):
@@ -834,11 +835,12 @@ def test_drawdown_briefing_delivery_and_rearming(rules_db, monkeypatch, mode):
     send = AsyncMock()
     ctx = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send))
 
-    def tick(day, dd, hour=14, live=True):
+    def tick(day, dd, hour=14, live=True, confirmed=False):
         now = datetime.fromisoformat(f"2026-09-{day:02d}T{hour}:50:00+08:00")
         monkeypatch.setattr(jobs, "datetime", SimpleNamespace(now=lambda tz: now))
         snap = snapshot(score=50)
         snap.snapshot_at = now.isoformat()
+        snap.confirmed_close = confirmed
         snap.technical_price_date = now.date().isoformat()
         snap.level, snap.scoring_mode = "WATCH", "ABSOLUTE_FALLBACK"
         snap.high_52w, snap.drawdown_52w = 1.5, dd
@@ -868,14 +870,18 @@ def test_drawdown_briefing_delivery_and_rearming(rules_db, monkeypatch, mode):
         assert bool(text) == (mode == 1)
         if text:
             assert ("下档 15%" if expected else "下档 5%") in text
-    assert tick(15, .05)[0] == 5
+    tier, text = tick(15, .05, hour=15, live=False, confirmed=True)
+    assert tier == 5 and "收盘后" in text and "当日已确认" in text and "仅有历史" not in text
+    tier, text = tick(16, .02, hour=15, live=False, confirmed=True)
+    assert tier == 0 and bool(text) == (mode == 1)
+    assert tick(17, .05)[0] == 5
 
     async def edit_during_delivery(**kwargs):
         rules_db.execute("UPDATE opportunity_rules SET revision=revision+1 WHERE id=1")
         rules_db.commit()
 
     send.side_effect = edit_during_delivery
-    assert tick(16, .08)[0] == 5
+    assert tick(18, .08)[0] == 5
 
 
 def test_summary_identifies_dividend_source_and_preserves_missing_spread():
@@ -892,4 +898,12 @@ def test_summary_identifies_dividend_source_and_preserves_missing_spread():
     snap.pb = 0.93
     snap.dividend_bond_spread = 3.1659
     assert '股债利差 +3.17 个百分点' in rule_ui.summary(snap)
-    assert 'PB 可含 ETF 持仓估算' in rule_ui.summary(snap)
+    assert 'PB 可含 ETF 持仓估算' not in rule_ui.summary(snap)
+    assert 'PB 可含 ETF 持仓估算' in format_opportunity_detail(snap)
+    assert 'PB 可含 ETF 持仓估算' in ' '.join(format_metric_lines(snap))
+    for pb in (0, -1, float('nan')):
+        snap.pb = pb
+        detail = format_opportunity_detail(snap)
+        metrics = ' '.join(format_metric_lines(snap))
+        assert 'PB 可含' not in detail + metrics
+        assert 'PB 缺失' in metrics and ' · PB：' not in detail

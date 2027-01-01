@@ -693,3 +693,11 @@ def test_live_valuation_rejects_wrong_benchmark():
     frame = pd.DataFrame({"指数代码": [922], "日期": ["2026-12-14"], "股息率1": [4.58], "股息率2": [4.75]})
     assert normalize_csi_valuation(frame, "000922") is not None
     assert normalize_csi_valuation(frame, "930955") is None
+
+
+def test_benchmark_accepts_integral_float_only_and_trims_code():
+    from src.valuation_fetcher import _matches_benchmark
+
+    assert _matches_benchmark(pd.Series([922.0]), " 000922 ")
+    for invalid in (922.5, float("nan"), 930955.0):
+        assert not _matches_benchmark(pd.Series([922.0, invalid]), "000922")

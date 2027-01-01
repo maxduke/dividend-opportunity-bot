@@ -58,8 +58,11 @@ def _as_number(value) -> Optional[float]:
 def _matches_benchmark(values: pd.Series, code: str) -> bool:
     # AKShare reads numeric codes like 000922 as integers.
     codes = values.astype("string").str.strip().str.upper()
+    if pd.api.types.is_float_dtype(values):
+        codes = codes.str.replace(r"^([0-9]+)\.0+$", r"\1", regex=True)
     numeric = codes.str.isdigit().fillna(False)
     codes = codes.where(~numeric, codes.str.zfill(6))
+    code = code.strip()
     expected = code.zfill(6) if code.isdigit() else code.upper()
     return bool(codes.eq(expected).fillna(False).all())
 

@@ -803,7 +803,7 @@ def _draw_score_bars(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     spread_note = _fmt(snapshot.dividend_bond_spread, 2, "", signed=True)
     if _finite(snapshot.spread_percentile) is not None:
         spread_note += f" (P{snapshot.spread_percentile * 100:.0f})"
-    pb_note = _fmt(snapshot.pb, 2)
+    pb_note = _fmt(snapshot.pb, 2) if snapshot.has_pb else "暂无"
     if _finite(snapshot.pb_percentile) is not None:
         pb_note += f" (P{snapshot.pb_percentile * 100:.0f})"
     ma_note = _fmt(None if snapshot.ma200_deviation is None else snapshot.ma200_deviation * 100, 1, "%", signed=True)

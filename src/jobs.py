@@ -57,6 +57,7 @@ from .market import (
 from .metrics import level_icon, level_rank
 from .opportunity import (
     briefing_drawdown_change,
+    confirmed_briefing_close,
     evaluate_opportunity,
     format_briefing_overview,
     format_drawdown_targets,
@@ -455,7 +456,8 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
         if mode == BRIEFING_SMART and not should_send:
             logger.info("静默巡检完成（用户 %s）：没有新回撤档、评分达标或数据异常。", user_id)
             continue
-        title = "🔔 <b>收盘前红利机会提醒" if mode == BRIEFING_SMART else "📰 <b>收盘前红利机会简报"
+        period = "收盘后" if now.hour >= 15 else "收盘前"
+        title = f"🔔 <b>{period}红利机会提醒" if mode == BRIEFING_SMART else f"📰 <b>{period}红利机会简报"
         message = f"{title}（{today}）</b>\n"
         if reasons:
             label = "触发原因" if mode == BRIEFING_SMART else "今日关注"
@@ -479,7 +481,9 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                 asset_label = html.escape(str(rule["asset_name"] or rule["asset_code"]))
                 message += f"❓ {asset_label} ({rule['asset_code']}) 查询失败，请稍后使用 /opcheck {rule['id']} 重试\n\n"
                 continue
-            if snapshot.technical_price_basis == "qfq_history_close":
+            if confirmed_briefing_close(snapshot, now):
+                message += "使用当日已确认的前复权收盘价。\n"
+            elif snapshot.technical_price_basis == "qfq_history_close":
                 message += "⚠️ 实时行情未用于评分，本条使用历史收盘价。\n"
                 if snapshot.data_notes:
                     message += html.escape(snapshot.data_notes[0]) + "\n"
@@ -500,7 +504,7 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                 extra_lines += f"  重点：{html.escape(drivers)}\n"
             if snapshot.ma200_deviation is not None:
                 extra_lines += f"  MA200 偏离 {snapshot.ma200_deviation:+.1%}\n"
-            if snapshot.dividend_yield_used is not None and (snapshot.pb is None or snapshot.pb <= 0):
+            if snapshot.dividend_yield_used is not None and not snapshot.has_pb:
                 extra_lines += "  PB 缺失，估值中该项计 0 分\n"
             risk = snapshot_risk_warning(snapshot)
             if risk in HIGH_RISK_WARNING_LABELS:

@@ -1378,7 +1378,7 @@ def test_detail_shows_52w_position_reference_prices_and_valuation_ranges():
     assert "股息率区间（近5年）：均值 4.92%（3.80% ~ 6.10%）" in detail
     assert "利差区间（近5年）：均值 2.95（1.50 ~ 4.80）" in detail
     assert "52周位置：72%" in detail and "低 1.363 ~ 高 1.662" in detail
-    assert "参考价位：MA200 1.546 | -5% 1.469 | -10% 1.391" in detail
+    assert "MA200：1.546" in detail and "-5% 1.469" not in detail
     assert "+10%警戒" not in detail
 
     snap.ma200_deviation = 0.08
@@ -1874,3 +1874,57 @@ def test_drawdown_targets_and_briefing_crossing():
         assert op.briefing_drawdown_change(changed, snap, now) is None
     snap.technical_price_basis = "unavailable"
     assert op.format_drawdown_targets(snap) == ""
+
+
+def test_small_change_persists_pb_and_source_transitions(monkeypatch):
+    from src import opportunity as op
+
+    old = _snapshot(55, "WATCH")
+    old.valuation_source = "csindex"
+    monkeypatch.setattr(op, "latest_opportunity_snapshot", lambda _: vars(old))
+    new = _snapshot(56, "WATCH")
+    new.valuation_source = "csindex"
+    assert not op.snapshot_should_persist(1, new)
+    new.pb = 1.6  # remains zero points
+    assert op.snapshot_should_persist(1, new)
+    new.pb = None
+    new.valuation_source = "csv_import"
+    assert op.snapshot_should_persist(1, new)
+
+
+def test_invalid_drawdown_can_neither_alert_nor_rearm():
+    from src import opportunity as op
+
+    snap = _snapshot(55, "WATCH")
+    snap.technical_price_basis, snap.technical_price_date = "qfq_realtime", "2026-08-13"
+    snap.scoring_mode, snap.data_quality = "PERCENTILE", "OK"
+    rule = _rule(last_drawdown_tier=5)
+    for high, dd in [(float("nan"), 0), (-1, .12), (float("inf"), .12), (2, float("nan")), (2, -.1)]:
+        snap.high_52w, snap.drawdown_52w = high, dd
+        assert not op.format_drawdown_targets(snap)
+        assert op.briefing_drawdown_change(rule, snap, None) is None
+
+
+def test_confirmed_close_eligibility_comes_from_price_series(monkeypatch, mock_calendar_preload):
+    from src import opportunity as op
+
+    now = datetime.fromisoformat("2026-08-24T15:05:00+08:00")
+    monkeypatch.setattr(op, "_now", lambda: now)
+    monkeypatch.setattr(op, "get_cached_valuation", AsyncMock(return_value=None))
+    df = pd.DataFrame({"收盘": [100.0] * 549 + [91.0]}, index=pd.bdate_range(end=now.date(), periods=550))
+    rule = _rule(last_monitor_score=50)
+    for fetched, confirmed in [("14:59", False), ("15:00", True)]:
+        df.attrs.update(price_basis="qfq", price_basis_asof="2026-08-24",
+                        fetched_at=f"2026-08-24T{fetched}:00+08:00")
+        snap = asyncio.run(evaluate_opportunity(rule, SimpleNamespace(bot_data={}), hist_df=df, fetch_quote=False))
+        assert snap.confirmed_close is confirmed
+        assert snap.technical_price_basis == "qfq_history_close"
+        # Isolate the price gate with otherwise eligible valuation inputs.
+        snap.data_quality, snap.scoring_mode, snap.total_score = "INSUFFICIENT_VALUATION_HISTORY", "ABSOLUTE_FALLBACK", 65
+        _, reasons = op.smart_briefing_triggers([rule], {1: snap}, now)
+        assert any("仅有历史" in r for r in reasons) is not confirmed
+        assert any("达到补仓阈值" in r for r in reasons) is confirmed
+        assert any("触及 8%" in r for r in reasons) is confirmed
+        changed = dict(rule, last_monitor_model="v1")
+        assert op.should_rebaseline_monitor_in_briefing(changed, snap, intraday_monitor_enabled=False) is confirmed
+        assert op.briefing_drawdown_change(rule, snap, now + timedelta(days=1)) is None
