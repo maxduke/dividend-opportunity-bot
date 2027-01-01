@@ -693,7 +693,7 @@ async def set_rule_active(rule, user_id, context, active, work=None):
             SET is_active = 1, revision = revision + 1, last_score = ?, last_level = ?,
                 last_observed_at = ?, last_monitor_score = ?, last_monitor_level = ?,
                 last_monitor_model = ?, last_monitor_feature_version = ?,
-                last_monitor_model_reset_date = NULL,
+                last_monitor_model_reset_date = NULL, last_drawdown_tier = NULL,
                 last_alert_score = NULL, last_alert_level = NULL, last_alert_at = NULL,
                 updated_at = ?
             WHERE id = ? AND user_id = ?
@@ -735,8 +735,8 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_html(
             f"您的每日简报当前为 <b>{status}</b> 状态。\n\n"
             "可选模式：\n"
-            "• <code>/briefing on</code> - 每个交易日收盘前推送简报\n"
-            "• <code>/briefing smart</code> - 静默巡检并积累数据，仅达标或异常时推送\n"
+            "• <code>/briefing on</code> - 每个交易日按配置时间推送简报\n"
+            "• <code>/briefing smart</code> - 评分达标、触及新回撤档或数据异常时推送\n"
             "• <code>/briefing off</code> - 关闭"
         )
         return
@@ -747,7 +747,7 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (BRIEFING_DAILY, user_id),
             swallow_errors=False,
         )
-        await update.message.reply_text("✅ 已为您开启每日收盘前简报功能。")
+        await update.message.reply_text("✅ 已为您开启每日简报功能。")
     elif command == "smart":
         db_execute(
             "UPDATE whitelist SET daily_briefing_enabled = ? WHERE user_id = ?",
@@ -756,8 +756,8 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(
             "✅ 已切换为静默巡检模式。\n"
-            "交易日 14:50 将照常自动更新估值并积累历史数据；"
-            "平时静音，仅在任意规则达到阈值或出现数据异常/降级时推送提醒。"
+            f"交易日按简报时间（{', '.join(_briefing_times()) or '尚未配置'}）更新估值并积累历史数据。"
+            "评分达标、触及新回撤档或数据异常时推送提醒。"
         )
     elif command == "off":
         db_execute(
@@ -765,7 +765,7 @@ async def briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (BRIEFING_OFF, user_id),
             swallow_errors=False,
         )
-        await update.message.reply_text("✅ 已为您关闭每日收盘前简报功能。")
+        await update.message.reply_text("✅ 已为您关闭每日简报功能。")
     else:
         await update.message.reply_text("指令格式错误。请使用 /briefing on、/briefing smart 或 /briefing off。")
 

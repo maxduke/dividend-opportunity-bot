@@ -280,11 +280,12 @@ def build_indicator_close_series(
             closes = closes.sort_index()
         return IndicatorPriceSeries(closes, quote_obj.price, today, True, False, None)
 
-    if current.time() >= time(15, 0) and latest_date == today:
+    if trading_today and current.time() >= time(15, 0) and latest_date == today:
         fetched_at = _to_shanghai_datetime(hist_df.attrs.get("fetched_at"))
         if (
             fetched_at is not None
             and fetched_at.date() == today
+            and fetched_at <= current
             and fetched_at.time() >= time(15, 0)
         ):
             # Post-close settlement quotes (e.g. Tencent 16:14) exceed 15:00, but

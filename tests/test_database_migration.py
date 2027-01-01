@@ -86,7 +86,7 @@ def test_legacy_database_migration_is_non_destructive(monkeypatch, tmp_path):
         row["name"]
         for row in database.db_execute("PRAGMA table_info(opportunity_rules)", fetchall=True)
     }
-    assert {"pricing_asset_code", "last_monitor_feature_version", "last_monitor_methodology_version"} <= rule_columns
+    assert {"last_drawdown_tier", "pricing_asset_code", "last_monitor_feature_version", "last_monitor_methodology_version"} <= rule_columns
     val_columns = {
         row["name"]
         for row in database.db_execute("PRAGMA table_info(benchmark_valuation_snapshots)", fetchall=True)

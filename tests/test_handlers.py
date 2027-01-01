@@ -526,11 +526,15 @@ def test_briefing_smart_mode_command_and_guidance(monkeypatch):
         message=SimpleNamespace(reply_text=reply_text, reply_html=reply_html),
     )
 
+    monkeypatch.setattr(handlers, "BRIEFING_TIMES_STR", "15:05,invalid, 14:50,15:05")
     # Set smart mode
     asyncio.run(handlers.briefing_command.__wrapped__(update, SimpleNamespace(args=["smart"])))
     assert db.call_args.args[1] == (BRIEFING_SMART, 9)
     assert "静默巡检" in reply_text.await_args.args[0]
 
+    assert "14:50, 15:05" in reply_text.await_args.args[0]
+    assert "invalid" not in reply_text.await_args.args[0]
+    monkeypatch.setattr(handlers, "BRIEFING_TIMES_STR", "14:50")
     # Query current status without args
     asyncio.run(handlers.briefing_command.__wrapped__(update, SimpleNamespace(args=[])))
     assert "静默巡检（达标/异常才推）" in reply_html.await_args.args[0]
