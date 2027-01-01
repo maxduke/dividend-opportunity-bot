@@ -250,6 +250,36 @@ def _snapshot_feature_version(scoring_model: Optional[str], drawdown_feature_ver
     return str(drawdown_feature_version or DRAWDOWN_FEATURE_VERSION).strip().lower()
 
 
+def _valuation_changes(previous, current):
+    """Recover PB points from the stored valuation subtotal, including percentile mode."""
+    old_dy = _float_or_none(_row_value(previous, "dividend_yield_score"))
+    old_spread = _float_or_none(_row_value(previous, "spread_score"))
+    old_val = _float_or_none(_row_value(previous, "valuation_score"))
+    if None in (old_dy, old_spread, old_val):
+        return []
+    dy = current.dividend_yield_score - old_dy
+    spread = current.spread_score - old_spread
+    pb = current.valuation_score - old_val - dy - spread
+    old_pb = (_float_or_none(_row_value(previous, "pb")) or 0) > 0
+    new_pb = (current.pb or 0) > 0
+    label = "PB"
+    if old_pb != new_pb:
+        label = "PB补齐" if new_pb else "PB缺失"
+    changes = [
+        f"{key}{_format_signed_delta(value)}"
+        for key, value in (("股息率", dy), ("股债", spread), (label, pb))
+        if abs(value) >= 0.05
+    ]
+    if old_pb != new_pb and abs(pb) < 0.05:
+        changes.append(label)
+    for key, name in (("valuation_source", "估值来源"), ("scoring_mode", "估值模式")):
+        old = _row_value(previous, key)
+        new = getattr(current, key)
+        if old and new and old != new:
+            changes.append(f"{name}变化")
+    return changes
+
+
 def compute_score_attribution(
     previous_snapshot,
     current_snapshot: OpportunitySnapshot,
@@ -270,8 +300,9 @@ def compute_score_attribution(
     if prev_total is None:
         return None, None
     delta = round(current_snapshot.total_score - prev_total, 2)
-    if abs(delta) < 0.05:
-        return 0.0, "较上次持平"
+    valuation_changes = _valuation_changes(previous_snapshot, current_snapshot)
+    if abs(delta) < 0.05 and not valuation_changes:
+        return 0.0, "持平"
 
     prev_val = _float_or_none(_row_value(previous_snapshot, "valuation_score")) or 0.0
     prev_lt = _float_or_none(_row_value(previous_snapshot, "long_term_score")) or 0.0
@@ -296,9 +327,11 @@ def compute_score_attribution(
         diffs.append(("拥挤", current_snapshot.crowding_score - prev_crowd))
 
     parts = [f"{label}{_format_signed_delta(diff)}" for label, diff in diffs if abs(diff) >= 0.05]
-    summary = _format_signed_delta(delta)
+    summary = _format_signed_delta(delta) if abs(delta) >= 0.05 else "持平"
     if parts:
         summary = f"{summary}（{'、'.join(parts)}）"
+    if valuation_changes:
+        summary += " · " + "、".join(valuation_changes)
     return delta, summary
 
 
@@ -1031,6 +1064,8 @@ def snapshot_should_persist(rule_id: int, snapshot: OpportunitySnapshot, alert_s
         snapshot.scoring_model, SCORING_MODEL
     ):
         return True
+    if _valuation_changes(previous, snapshot):
+        return True
     if previous["level"] != snapshot.level:
         return True
     return abs(float(previous["total_score"] or 0) - snapshot.total_score) >= 5
@@ -1235,6 +1270,46 @@ def _parse_datetime(value: Optional[str]) -> Optional[datetime]:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=SHANGHAI_TZ)
     return parsed.astimezone(SHANGHAI_TZ)
+
+
+DRAWDOWN_TIERS = (5, 8, 12, 15)
+
+
+def drawdown_tier(dd: float) -> int:
+    return max((t for t in DRAWDOWN_TIERS if dd + 1e-12 >= t / 100), default=0)
+
+
+def drawdown_targets(snapshot: OpportunitySnapshot) -> dict[int, float]:
+    high = getattr(snapshot, "high_52w", None)
+    dd = getattr(snapshot, "drawdown_52w", None)
+    if not high or dd is None or snapshot.technical_price_basis == "unavailable":
+        return {}
+    return {t: high * (1 - t / 100) for t in DRAWDOWN_TIERS}
+
+
+def format_drawdown_targets(
+    snapshot: OpportunitySnapshot, *, compact: bool = False, notified_tier: int = 0
+) -> str:
+    prices = drawdown_targets(snapshot)
+    if not prices:
+        return ""
+    high, dd = snapshot.high_52w, snapshot.drawdown_52w
+    proxy = getattr(snapshot, "pricing_asset_code", None)
+    label = "代理ETF " if proxy and proxy != snapshot.asset_code else ""
+    prefix = f"{label}252日回撤 {dd:.2%}"
+    tier = drawdown_tier(dd)
+    if tier:
+        prefix += f" · 当前 {tier}% 档"
+    if compact:
+        if notified_tier > tier:
+            prefix += f" · 本轮已报 {notified_tier}% 档"
+        following = next((t for t in DRAWDOWN_TIERS if t > max(tier, notified_tier)), None)
+        if following is None:
+            return prefix
+        remaining = (following / 100 - dd) / (1 - dd)
+        return prefix + f" · 下档 {following}% ≈ {prices[following]:.3f}（再跌 {remaining:.2%}）"
+    targets = " ｜ ".join(f"{t}% ≈ {value:.3f}" for t, value in prices.items())
+    return f"{prefix}（前复权高点 {high:.3f}）\n回撤观察价：{targets}\n"
 
 
 def should_send_opportunity_alert(
@@ -1450,10 +1525,34 @@ def rule_in_model_reset_cooldown_today(
     return reset_date == _effective_briefing_date(snapshot, now)
 
 
+def briefing_drawdown_change(rule, snapshot: OpportunitySnapshot, now: Optional[datetime]) -> Optional[int]:
+    """Positive = newly reached tier; zero = rearmed; None = no state change."""
+    dd = snapshot.drawdown_52w
+    if (
+        dd is None
+        or not snapshot.high_52w
+        or snapshot.technical_price_basis != "qfq_realtime"
+        or snapshot.technical_price_date != _effective_briefing_date(snapshot, now).isoformat()
+        or snapshot.data_quality not in VALID_ADVICE_DATA_QUALITIES
+        or snapshot.scoring_mode == "NONE"
+        or snapshot.active_model_available is False
+        or rule_has_model_transition(rule, snapshot)
+        or rule_in_model_reset_cooldown_today(rule, snapshot, now=now)
+    ):
+        return None
+    prior = _row_value(rule, "last_drawdown_tier") or 0
+    if prior and dd <= 0.02 + 1e-12:
+        return 0
+    tier = drawdown_tier(dd)
+    return tier if tier > prior else None
+
+
 def smart_briefing_triggers(
     ordered_rules,
     snapshots: dict,
     now: Optional[datetime] = None,
+    *,
+    tier_changes: Optional[dict[int, int]] = None,
 ) -> tuple[bool, list[str]]:
     """Return whether smart briefing should push and concise human-readable reasons."""
     reasons: list[str] = []
@@ -1464,6 +1563,9 @@ def smart_briefing_triggers(
             continue
         if getattr(snap, "active_model_available", None) is False:
             reasons.append(f"{snap.asset_code} 候选模型回撤数据不可用（降级）")
+            continue
+        if snap.technical_price_basis == "qfq_history_close":
+            reasons.append(f"{snap.asset_code} 数据异常/降级（仅有历史收盘价）")
             continue
         if snap.technical_price_basis != "qfq_realtime" or snap.data_quality in _ANOMALY_DATA_QUALITIES:
             displayed_quality = (
@@ -1477,12 +1579,19 @@ def smart_briefing_triggers(
             rule, snap, now=now
         ):
             continue
+        tier = (
+            tier_changes.get(rule["id"])
+            if tier_changes is not None
+            else briefing_drawdown_change(rule, snap, now)
+        )
+        if tier:
+            reasons.append(f"{snap.asset_code} 触及 {tier}% 回撤观察档")
         min_score = _float_or_none(_row_value(rule, "min_score"))
         if min_score is None:
             min_score = float(OPPORTUNITY_ALERT_THRESHOLD)
         if snap.scoring_mode != "NONE" and snap.total_score >= min_score:
             reasons.append(
-                f"{snap.asset_code} 达到补仓阈值（{snap.total_score:.0f} ≥ {min_score:g}）"
+                f"{snap.asset_code} 达到补仓阈值（{snap.total_score:g} ≥ {min_score:g}）"
             )
     return bool(reasons), reasons
 
@@ -1741,7 +1850,9 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     dp2 = snapshot.dividend_yield2
     both_missing = dp1 is None and dp2 is None
     both_equal = dp1 is not None and dp2 is not None and abs(float(dp1) - float(dp2)) < 1e-6
-    if both_missing or both_equal:
+    if snapshot.valuation_source == "etf_holdings":
+        dy_line = f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}（ETF 持仓估算）\n"
+    elif both_missing or both_equal:
         dy_line = f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}（{CSI_DIVIDEND_YIELD_FIELD}）\n"
     else:
         dy_line = (
@@ -1758,6 +1869,9 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         pe_val = pe2 if pe2 is not None else pe1
         pe_part = f"PE：{f(pe_val, 2)}"
     pe_pb_line = f"{pe_part} · PB：{f(snapshot.pb, 2)}\n" if snapshot.pb is not None else f"{pe_part}\n"
+
+    if snapshot.valuation_source == "csindex" and snapshot.pb is not None:
+        pe_pb_line += "PB 可含 ETF 持仓估算\n"
 
     mode_label = _display_label(SCORING_MODE_LABELS, snapshot.scoring_mode)
     pct_parts: list[str] = []
@@ -1908,6 +2022,7 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
         f"{price_lines}"
         f"{ma_line}"
         f"{position_52w_line}"
+        f"{format_drawdown_targets(snapshot)}"
         f"{ref_prices_line}"
         f"{trend_z_line}\n"
         f"⚡ <b>战术</b> {snapshot.tactical_score:.0f} / 20 · 🌊 <b>拥挤风控</b> {snapshot.crowding_score:.0f} / 10\n"
@@ -1925,6 +2040,28 @@ def format_opportunity_detail(snapshot: OpportunitySnapshot, alert_reason: Optio
     )
 
 
+def valuation_origin(snapshot: OpportunitySnapshot) -> str:
+    """Only the row source is stored. A CSI row can include a separately supplied PB."""
+    source = getattr(snapshot, "valuation_source", None)
+    if source == "etf_holdings":
+        return "估值来自 ETF 持仓估算\n"
+    if source == "csv_import":
+        return "估值来自本地导入\n"
+    if source == "csindex":
+        pb = " · PB 可含 ETF 持仓估算" if snapshot.pb is not None else ""
+        return f"中证指数{CSI_DIVIDEND_YIELD_FIELD}{pb}\n"
+    return ""
+
+
+def format_yield_summary(snapshot: OpportunitySnapshot) -> str:
+    if snapshot.dividend_yield_used is None:
+        return "股息率暂无\n"
+    line = f"股息率 {snapshot.dividend_yield_used:.2f}%"
+    if snapshot.dividend_bond_spread is not None:
+        line += f" · 股债利差 {snapshot.dividend_bond_spread:+.2f} 个百分点"
+    return line + "\n" + valuation_origin(snapshot)
+
+
 def format_metric_lines(snapshot: OpportunitySnapshot) -> list[str]:
     """Key metrics shared by the compact alert and the daily briefing."""
     def f(value, digits, suffix="", scale=1):
@@ -1934,8 +2071,12 @@ def format_metric_lines(snapshot: OpportunitySnapshot) -> list[str]:
         f"股息率：{f(snapshot.dividend_yield_used, 2, '%')}",
         f"股息率—国债利差：{f(snapshot.dividend_bond_spread, 2, ' 个百分点')}",
     ]
-    if snapshot.pb is not None:
+    if origin := valuation_origin(snapshot):
+        lines.append(origin.rstrip())
+    if snapshot.pb is not None and snapshot.pb > 0:
         lines.append(f"PB：{f(snapshot.pb, 2)}")
+    elif snapshot.dividend_yield_used is not None:
+        lines.append("PB 缺失，估值中该项计 0 分")
     lines.extend([
         f"MA200 偏离度：{f(snapshot.ma200_deviation, 1, '%', 100)}",
         f"RSI14：{f(snapshot.rsi14, 1)}",
@@ -1970,7 +2111,8 @@ def format_opportunity_alert(snapshot: OpportunitySnapshot, reason: Optional[str
         f"{proxy_line}"
         f"估值基准：{html.escape(snapshot.benchmark_name)}\n\n"
         f"{score_lines}"
-        f"{metrics}\n\n"
+        f"{metrics}\n"
+        f"{format_drawdown_targets(snapshot)}\n"
         f"估值日期：{html.escape(snapshot.valuation_date or '暂无')}\n"
         f"国债日期：{html.escape(snapshot.cn10y_date or '暂无')}\n"
         f"价格日期：{html.escape(snapshot.technical_price_date or '暂无')}\n\n"

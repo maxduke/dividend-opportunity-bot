@@ -95,6 +95,7 @@ def db_init():
                 last_monitor_feature_version TEXT,
                 last_monitor_methodology_version TEXT,
                 last_monitor_model_reset_date TEXT,
+                last_drawdown_tier INTEGER,
                 last_alert_score REAL,
                 last_alert_level TEXT,
                 last_alert_at TEXT,
@@ -357,6 +358,8 @@ def _ensure_opportunity_rule_schema(cursor: sqlite3.Cursor):
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_feature_version TEXT")
     if "last_monitor_methodology_version" not in existing:
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_methodology_version TEXT")
+    if "last_drawdown_tier" not in existing:
+        cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_drawdown_tier INTEGER")
     if "last_monitor_model_reset_date" not in existing:
         cursor.execute("ALTER TABLE opportunity_rules ADD COLUMN last_monitor_model_reset_date TEXT")
 

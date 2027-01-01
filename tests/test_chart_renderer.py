@@ -416,3 +416,14 @@ def test_render_stretched_high_warning_badge():
     assert "暂停定投/等回落" in all_text
     assert "趋势高位" in all_text
     fig.clear()
+
+
+def test_price_ruler_matches_high_based_briefing_not_ma_offsets():
+    from matplotlib.figure import Figure
+    from src.chart_renderer import _draw_price_ruler
+
+    fig = Figure()
+    _draw_price_ruler(fig, _make_snapshot(high_52w=1.5, ma200=1.358, price=1.47, drawdown_52w=.02))
+    labels = {text.get_text() for text in fig.axes[0].texts}
+    assert {"回撤5%\n1.425", "回撤8%\n1.380", "回撤12%\n1.320", "回撤15%\n1.275"} <= labels
+    assert "MA200\n1.358" in labels

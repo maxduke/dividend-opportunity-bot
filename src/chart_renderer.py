@@ -36,7 +36,6 @@ from .metrics import (
     calculate_52w_low,
     calculate_ma,
     calculate_ma200,
-    calculate_ma200_reference_prices,
     score_crowding,
     score_ma200,
     score_pb,
@@ -46,6 +45,7 @@ from .opportunity import (
     OpportunitySnapshot,
     _normalized_model,
     compute_trend_channel,
+    drawdown_targets,
     snapshot_dca_action,
     snapshot_key_drivers,
     snapshot_risk_warning,
@@ -438,9 +438,10 @@ def _draw_header(fig: Figure, snapshot: OpportunitySnapshot) -> None:
         kpi_price_label = price_label
     kpis = [
         (kpi_price_label, _fmt(display_price, 3)),
-        ("股息率", _fmt(snapshot.dividend_yield_used, 2, "%")),
+        ("估算股息率" if snapshot.valuation_source == "etf_holdings" else "股息率",
+         _fmt(snapshot.dividend_yield_used, 2, "%")),
         ("股债利差", _fmt(snapshot.dividend_bond_spread, 2, "", signed=True)),
-        ("PB", _fmt(snapshot.pb, 2)),
+        ("252日回撤", _fmt(snapshot.drawdown_52w * 100 if drawdown_targets(snapshot) else None, 2, "%")),
         ("RSI14", _fmt(snapshot.rsi14, 1)),
         ("拥挤度", _fmt(snapshot.crowding_ratio, 2, "x")),
     ]
@@ -680,7 +681,7 @@ def _layout_ruler_labels(
 def _draw_price_ruler(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     _draw_card(fig, 0.035, 0.258, 0.93, 0.155)
     fig.text(
-        0.06, 0.391, "一维关键价位标尺",
+        0.06, 0.391, "252日高点回撤观察价" if drawdown_targets(snapshot) else "关键价位",
         fontproperties=_resolve_font_properties(size=11.0, weight="bold"),
         color=_TEXT_PRIMARY, va="center",
     )
@@ -701,18 +702,14 @@ def _draw_price_ruler(fig: Figure, snapshot: OpportunitySnapshot) -> None:
     low_52w = _finite(snapshot.low_52w)
     high_52w = _finite(snapshot.high_52w)
     ma200 = _finite(snapshot.ma200)
-    ma60 = _finite(snapshot.ma60)
     _, cur_price, ruler_label = price_display_info(snapshot)
 
     if low_52w is not None:
         landmarks.append((low_52w, f"52周低\n{low_52w:.3f}", _TEXT_SECONDARY, False))
-    ma_refs = calculate_ma200_reference_prices(ma200)
-    if ma_refs is not None:
-        landmarks.append((ma_refs["minus_10"], f"-10%\n{ma_refs['minus_10']:.3f}", _COLOR_LOW, False))
-        landmarks.append((ma_refs["minus_5"], f"-5%\n{ma_refs['minus_5']:.3f}", "#10B981", False))
-        landmarks.append((ma_refs["ma200"], f"MA200\n{ma_refs['ma200']:.3f}", _COLOR_MA200, False))
-    if ma60 is not None:
-        landmarks.append((ma60, f"MA60\n{ma60:.3f}", _COLOR_MA60, False))
+    for tier, price in drawdown_targets(snapshot).items():
+        landmarks.append((price, f"回撤{tier}%\n{price:.3f}", _COLOR_LOW, False))
+    if ma200 is not None:
+        landmarks.append((ma200, f"MA200\n{ma200:.3f}", _COLOR_MA200, False))
     if high_52w is not None:
         landmarks.append((high_52w, f"52周高\n{high_52w:.3f}", _TEXT_SECONDARY, False))
     if ruler_label is not None and cur_price is not None and cur_price > 0:

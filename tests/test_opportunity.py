@@ -596,6 +596,7 @@ def test_alert_and_briefing_share_metric_lines():
     assert lines == [
         "股息率：5.42%",
         "股息率—国债利差：3.60 个百分点",
+        "PB 缺失，估值中该项计 0 分",
         "MA200 偏离度：-7.1%",
         "RSI14：33.2",
     ]
@@ -1815,3 +1816,61 @@ def test_trend_channel_z_cache_isolation_chart_parity_and_raw_precision(monkeypa
     assert chart_ch_1000 is not None
     assert (chart_ch_1000.end_date - chart_ch_1000.start_date).days <= 1000
     assert snap_1000.trend_channel_z == pytest.approx(chart_ch_1000.current_z)
+
+
+def test_valuation_attribution_explains_pb_recovery_even_if_score_flat():
+    from src.opportunity import compute_score_attribution
+
+    old = _snapshot(55, "WATCH")
+    old.dividend_yield_score, old.spread_score, old.valuation_score = 16, 15, 31
+    old.crowding_score = 8
+    new = _snapshot(55, "WATCH")
+    new.dividend_yield_score, new.spread_score, new.valuation_score = 16, 15, 39
+    new.pb = .91
+    delta, text = compute_score_attribution(old, new)
+    assert delta == 0 and "PB补齐+8" in text and "估值+8" in text and "拥挤-8" in text
+    assert "PB缺失-8" in compute_score_attribution(new, old)[1]
+    old.pb = .92
+    old.dividend_yield_score = 8
+    assert "股息率+8" in compute_score_attribution(old, new)[1]
+    assert "PB" not in compute_score_attribution(old, new)[1]
+
+
+def test_drawdown_targets_and_briefing_crossing():
+    from src import opportunity as op
+
+    snap = _snapshot(41, "NEUTRAL")
+    snap.asset_code, snap.pricing_asset_code = "008163", "515450"
+    snap.high_52w, snap.drawdown_52w = 1.56, 1 - .92
+    rule = _rule(last_score=40, last_level="NEUTRAL", last_drawdown_tier=5)
+    assert "代理ETF 252日回撤 8.00%" in op.format_drawdown_targets(snap)
+    assert "下档 12% ≈ 1.373" in op.format_drawdown_targets(snap, compact=True)
+    assert "8% ≈ 1.435" in op.format_opportunity_detail(snap)
+    snap.technical_price_basis = "qfq_realtime"
+    now = datetime.fromisoformat(snap.snapshot_at)
+    snap.technical_price_date = now.date().isoformat()
+    snap.data_quality = "OK"
+    snap.scoring_mode = "ABSOLUTE_FALLBACK"
+    assert not op.should_send_opportunity_alert(rule, snap)[0]
+    assert op.briefing_drawdown_change(rule, snap, now) == 8
+    assert op.smart_briefing_triggers([rule], {rule["id"]: snap}, now) == (
+        True, ["008163 触及 8% 回撤观察档"]
+    )
+    assert op.briefing_drawdown_change(dict(rule, last_drawdown_tier=8), snap, now) is None
+    snap.technical_price_date = "2026-08-12"
+    assert op.briefing_drawdown_change(rule, snap, now) is None
+    snap.technical_price_date = now.date().isoformat()
+    for key, value in [
+        ("data_quality", "STALE_VALUATION"), ("scoring_mode", "NONE"),
+        ("technical_price_basis", "qfq_history_close"), ("active_model_available", False),
+        ("drawdown_52w", None),
+    ]:
+        old = getattr(snap, key)
+        setattr(snap, key, value)
+        assert op.briefing_drawdown_change(rule, snap, now) is None
+        setattr(snap, key, old)
+    for changed in (dict(rule, last_monitor_model="v1"),
+                    dict(rule, last_monitor_model_reset_date=snap.technical_price_date)):
+        assert op.briefing_drawdown_change(changed, snap, now) is None
+    snap.technical_price_basis = "unavailable"
+    assert op.format_drawdown_targets(snap) == ""

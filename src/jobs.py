@@ -24,7 +24,6 @@ from .config import (
     ADMIN_USER_ID,
     BRIEFING_DAILY,
     BRIEFING_SMART,
-    CROWDING_LEVEL_LABELS,
     DATA_QUALITY_LABELS,
     DRAWDOWN_HISTORY_DAYS,
     DRAWDOWN_STATUS_LABELS,
@@ -55,11 +54,13 @@ from .market import (
     is_session_time,
     is_trading_day,
 )
-from .metrics import calculate_ma200_reference_prices, level_icon, level_rank
+from .metrics import level_icon, level_rank
 from .opportunity import (
+    briefing_drawdown_change,
     evaluate_opportunity,
     format_briefing_overview,
-    format_metric_lines,
+    format_drawdown_targets,
+    format_yield_summary,
     format_opportunity_alert,
     record_rule_alert,
     record_rule_evaluation,
@@ -67,7 +68,6 @@ from .opportunity import (
     save_opportunity_snapshot,
     should_rebaseline_monitor_in_briefing,
     should_send_opportunity_alert,
-    snapshot_dca_action,
     snapshot_key_drivers,
     snapshot_risk_warning,
     snapshot_should_persist,
@@ -344,6 +344,15 @@ def _row_briefing_mode(row) -> int:
         return BRIEFING_DAILY
 
 
+def _record_briefing_tier(rule, tier):
+    # An edit, pause or resume during Telegram delivery invalidates this observation.
+    db_execute(
+        """UPDATE opportunity_rules SET last_drawdown_tier = ?
+           WHERE id = ? AND user_id = ? AND is_active = 1 AND revision = ?""",
+        (tier, rule["id"], rule["user_id"], rule["revision"]),
+    )
+
+
 async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(SHANGHAI_TZ)
     await ensure_trade_days_loaded(now)
@@ -422,23 +431,36 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
 
     rules_by_user = defaultdict(list)
     for rule in rules:
-        if rule_is_current(rule):
-            rules_by_user[rule["user_id"]].append(rule)
+        rules_by_user[rule["user_id"]].append(rule)
     today = now.strftime("%Y年%m月%d日")
     for user_id, user_rules in rules_by_user.items():
-        ordered_rules = sort_briefing_rules(user_rules, snapshots)
+        ordered_rules = sort_briefing_rules([r for r in user_rules if rule_is_current(r)], snapshots)
+        if not ordered_rules:
+            continue
         mode = user_modes.get(user_id, BRIEFING_DAILY)
-        if mode == BRIEFING_SMART:
-            should_send, reasons = smart_briefing_triggers(ordered_rules, snapshots, now=now)
-            if not should_send:
-                logger.info("静默巡检完成（用户 %s）：未达阈值且数据正常，今日不推送。", user_id)
+        changes = {}
+        for rule in ordered_rules:
+            snap = snapshots.get(rule["id"])
+            if snap is None:
                 continue
-            message = (
-                f"🔔 <b>收盘前红利机会提醒（{today}）</b>\n"
-                f"触发原因：{html.escape('；'.join(reasons))}\n\n"
-            )
-        else:
-            message = f"📰 <b>收盘前红利机会简报（{today}）</b>\n\n"
+            tier = briefing_drawdown_change(rule, snap, now)
+            if tier is not None:
+                changes[rule["id"]] = tier
+            if tier == 0:
+                # Recovery is an observation, including on a silent smart briefing.
+                _record_briefing_tier(rule, 0)
+        should_send, reasons = smart_briefing_triggers(
+            ordered_rules, snapshots, now=now, tier_changes=changes
+        )
+        if mode == BRIEFING_SMART and not should_send:
+            logger.info("静默巡检完成（用户 %s）：没有新回撤档、评分达标或数据异常。", user_id)
+            continue
+        title = "🔔 <b>收盘前红利机会提醒" if mode == BRIEFING_SMART else "📰 <b>收盘前红利机会简报"
+        message = f"{title}（{today}）</b>\n"
+        if reasons:
+            label = "触发原因" if mode == BRIEFING_SMART else "今日关注"
+            message += f"{label}：{html.escape('；'.join(reasons))}\n"
+        message += "\n"
         if any(
             snapshots.get(rule["id"]) is not None
             and snapshots[rule["id"]].technical_price_basis == "unavailable"
@@ -449,6 +471,8 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                 "请使用 /opcheck 查看详情。\n\n"
             )
         message += format_briefing_overview(ordered_rules, snapshots)
+        if any(resolve_pricing_asset_code(rule) != rule["asset_code"] for rule in ordered_rules):
+            message += "联接基金按代理 ETF 观察回撤，参考价不代表申购净值。\n\n"
         for rule in ordered_rules:
             snapshot = snapshots.get(rule["id"])
             if snapshot is None:
@@ -466,26 +490,23 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                 if snapshot.pricing_asset_code and snapshot.pricing_asset_code != snapshot.asset_code
                 else ""
             )
-            extra_lines = f"  参考定投：{html.escape(snapshot_dca_action(snapshot))}\n"
+            prior = rule["last_drawdown_tier"] if "last_drawdown_tier" in rule.keys() else None
+            target = format_drawdown_targets(
+                snapshot, compact=True, notified_tier=changes.get(rule["id"], prior or 0)
+            )
+            extra_lines = f"  {target}\n" if target else ""
             drivers = snapshot_key_drivers(snapshot)
             if drivers:
                 extra_lines += f"  重点：{html.escape(drivers)}\n"
-            pos_ref_parts = []
-            if getattr(snapshot, "position_52w", None) is not None:
-                pos_ref_parts.append(f"52周位置 {snapshot.position_52w * 100:.0f}%")
-            ma_refs = calculate_ma200_reference_prices(getattr(snapshot, "ma200", None))
-            if ma_refs is not None:
-                pos_ref_parts.append(f"参考价 MA200 {ma_refs['ma200']:.3f} / -5% {ma_refs['minus_5']:.3f}")
-            if pos_ref_parts:
-                extra_lines += f"  {' · '.join(pos_ref_parts)}\n"
+            if snapshot.ma200_deviation is not None:
+                extra_lines += f"  MA200 偏离 {snapshot.ma200_deviation:+.1%}\n"
+            if snapshot.dividend_yield_used is not None and (snapshot.pb is None or snapshot.pb <= 0):
+                extra_lines += "  PB 缺失，估值中该项计 0 分\n"
             risk = snapshot_risk_warning(snapshot)
             if risk in HIGH_RISK_WARNING_LABELS:
                 extra_lines += f"  {html.escape(HIGH_RISK_WARNING_LABELS[risk])}\n"
             if getattr(snapshot, "score_delta_reason", None):
                 extra_lines += f"  较上次：{html.escape(snapshot.score_delta_reason)}\n"
-            if getattr(snapshot, "crowding_ratio", None) is not None:
-                c_label = CROWDING_LEVEL_LABELS.get(snapshot.crowding_level, snapshot.crowding_level or "暂无")
-                extra_lines += f"  拥挤度：{snapshot.crowding_ratio:.2f}x（{html.escape(c_label)}）\n"
             if getattr(snapshot, "drawdown_status", None) is not None:
                 dd_q = getattr(snapshot, "drawdown_percentile_252", None)
                 dd_252 = getattr(snapshot, "drawdown_52w", None)
@@ -498,14 +519,15 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                 else:
                     dd_label = DRAWDOWN_STATUS_LABELS.get(snapshot.drawdown_status, snapshot.drawdown_status)
                     extra_lines += f"  回撤(研究)：{html.escape(dd_label)}\n"
+            if technically_degraded:
+                extra_lines += "  技术数据：不可用\n"
             message += (
                 f"{level_icon(snapshot.level)} <b>{html.escape(snapshot.asset_name)}</b> ({snapshot.asset_code}){proxy_suffix}\n"
                 f"  评分：<b>{snapshot.total_score:.0f}</b> | 等级：{OPPORTUNITY_LEVEL_LABELS.get(snapshot.level, snapshot.level)}\n"
-                f"  模式：<code>{html.escape(SCORING_MODE_LABELS.get(snapshot.scoring_mode, snapshot.scoring_mode))}</code> | 数据：<code>{html.escape(DATA_QUALITY_LABELS.get(displayed_quality, displayed_quality))}</code>\n"
-                f"  技术数据：{'不可用' if technically_degraded else '可用'}\n"
-                f"  截至：价格 {html.escape(snapshot.technical_price_date or '暂无')} | 估值 {html.escape(snapshot.valuation_date or '暂无')}\n"
-                + "".join(f"  {line}\n" for line in format_metric_lines(snapshot))
+                + "".join(f"  {line}\n" for line in format_yield_summary(snapshot).splitlines())
                 + extra_lines
+                + f"  模式：<code>{html.escape(SCORING_MODE_LABELS.get(snapshot.scoring_mode, snapshot.scoring_mode))}</code> | 数据：<code>{html.escape(DATA_QUALITY_LABELS.get(displayed_quality, displayed_quality))}</code>\n"
+                f"  截至：价格 {html.escape(snapshot.technical_price_date or '暂无')} | 估值 {html.escape(snapshot.valuation_date or '暂无')}\n"
                 + "\n"
             )
         try:
@@ -526,6 +548,10 @@ async def _daily_briefing_job(context: ContextTypes.DEFAULT_TYPE):
                             user_id,
                         )
                         await asyncio.sleep(wait_seconds)
+            for rule in ordered_rules:
+                tier = changes.get(rule["id"])
+                if tier:
+                    _record_briefing_tier(rule, tier)
             logger.info("已成功向用户 %s 发送每日 Opportunity 简报。", user_id)
         except Forbidden:
             db_execute(

@@ -425,6 +425,13 @@ def test_import_valuation_csv_respects_live_sources_unless_overwrite(monkeypatch
     assert by_date["2026-11-28"]["dividend_yield2"] == 4.9
     assert by_date["2026-11-28"]["source"] == "etf_holdings"
 
+    partial = tmp_path / "partial.csv"
+    partial.write_text("date,dividend_yield2\n2026-11-27,4.6\n", encoding="utf-8")
+    valuation_fetcher.import_valuation_csv(partial, "SPCLLHCP")
+    saved = valuation_fetcher.get_valuation_history("SPCLLHCP", date(2026, 11, 27), date(2026, 11, 27))[0]
+    assert saved["dividend_yield2"] == 4.6
+    assert saved["pb"] == 0.88 and saved["dividend_yield1"] == 4.5
+
     # overwrite=True updates live source row
     valuation_fetcher.import_valuation_csv(
         csv_file, "SPCLLHCP", decimal_yield=True, overwrite=True
@@ -656,3 +663,33 @@ def test_csi_pb_enrichment_requires_exact_date_match_and_preserves_existing_pb(m
     frame2, _ = asyncio.run(valuation_fetcher.fetch_benchmark_valuation("000922"))
     assert frame2.iloc[0]["pb"] == 0.89
     assert frame2.iloc[1]["pb"] == 0.9226
+
+
+def test_import_checks_index_and_keeps_explicit_dp2_separate(tmp_path, monkeypatch):
+    import pytest
+    from src import valuation_fetcher
+
+    path = tmp_path / "dy.csv"
+    captured = []
+
+    def persist(code, data, **kwargs):
+        captured.append(data)
+        return len(data)
+
+    monkeypatch.setattr(valuation_fetcher, "persist_valuation_rows", persist)
+    path.write_text("指数代码,日期,股息率2\n000922,2026-12-11,4.27\n930955,2026-12-14,4.78\n")
+    with pytest.raises(ValueError, match="代码"):
+        valuation_fetcher.import_valuation_csv(path, "000922")
+    assert not captured
+    path.write_text("指数代码,日期,股息率2\n922,2026-12-11,4.27\n")
+    assert valuation_fetcher.import_valuation_csv(path, "000922") == 1
+    assert captured[0]["股息率2"].iloc[0] == 4.27
+    assert pd.isna(captured[0]["股息率1"].iloc[0])
+
+
+def test_live_valuation_rejects_wrong_benchmark():
+    from src.valuation_fetcher import normalize_csi_valuation
+
+    frame = pd.DataFrame({"指数代码": [922], "日期": ["2026-12-14"], "股息率1": [4.58], "股息率2": [4.75]})
+    assert normalize_csi_valuation(frame, "000922") is not None
+    assert normalize_csi_valuation(frame, "930955") is None

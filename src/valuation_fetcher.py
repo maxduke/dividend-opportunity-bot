@@ -55,8 +55,20 @@ def _as_number(value) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
+def _matches_benchmark(values: pd.Series, code: str) -> bool:
+    # AKShare reads numeric codes like 000922 as integers.
+    codes = values.astype("string").str.strip().str.upper()
+    numeric = codes.str.isdigit().fillna(False)
+    codes = codes.where(~numeric, codes.str.zfill(6))
+    expected = code.zfill(6) if code.isdigit() else code.upper()
+    return bool(codes.eq(expected).fillna(False).all())
+
+
 def normalize_csi_valuation(frame: pd.DataFrame, benchmark_code: str) -> Optional[pd.DataFrame]:
     if frame is None or frame.empty:
+        return None
+    if "指数代码" in frame and not _matches_benchmark(frame["指数代码"], benchmark_code):
+        logger.warning("中证估值指数代码与目标基准 %s 不一致", benchmark_code)
         return None
     required = ("日期", "股息率1", "股息率2")
     if any(column not in frame.columns for column in required):
@@ -128,47 +140,29 @@ def persist_valuation_rows(
                 row.get("股息率2"),
                 str(row_source),
                 fetched,
+                overwrite_existing,
             )
         )
-    if overwrite_existing:
-        db_executemany(
-            """
-            INSERT INTO benchmark_valuation_snapshots (
-                benchmark_code, valuation_date, benchmark_name, pe1, pe2, pb,
-                dividend_yield1, dividend_yield2, source, fetched_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(benchmark_code, valuation_date) DO UPDATE SET
-                benchmark_name = COALESCE(excluded.benchmark_name, benchmark_valuation_snapshots.benchmark_name),
-                pe1 = COALESCE(excluded.pe1, benchmark_valuation_snapshots.pe1),
-                pe2 = COALESCE(excluded.pe2, benchmark_valuation_snapshots.pe2),
-                pb = COALESCE(excluded.pb, benchmark_valuation_snapshots.pb),
-                dividend_yield1 = COALESCE(excluded.dividend_yield1, benchmark_valuation_snapshots.dividend_yield1),
-                dividend_yield2 = COALESCE(excluded.dividend_yield2, benchmark_valuation_snapshots.dividend_yield2),
-                source = excluded.source,
-                fetched_at = excluded.fetched_at
-            """,
-            rows,
-        )
-    else:
-        db_executemany(
-            """
-            INSERT INTO benchmark_valuation_snapshots (
-                benchmark_code, valuation_date, benchmark_name, pe1, pe2, pb,
-                dividend_yield1, dividend_yield2, source, fetched_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(benchmark_code, valuation_date) DO UPDATE SET
-                benchmark_name = COALESCE(excluded.benchmark_name, benchmark_valuation_snapshots.benchmark_name),
-                pe1 = excluded.pe1,
-                pe2 = excluded.pe2,
-                pb = excluded.pb,
-                dividend_yield1 = excluded.dividend_yield1,
-                dividend_yield2 = excluded.dividend_yield2,
-                source = excluded.source,
-                fetched_at = excluded.fetched_at
-            WHERE benchmark_valuation_snapshots.source = 'csv_import'
-            """,
-            rows,
-        )
+    # A partial CSV refresh must not erase previously supplied PB or D/P1.
+    db_executemany(
+        """
+        INSERT INTO benchmark_valuation_snapshots (
+            benchmark_code, valuation_date, benchmark_name, pe1, pe2, pb,
+            dividend_yield1, dividend_yield2, source, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(benchmark_code, valuation_date) DO UPDATE SET
+            benchmark_name = COALESCE(excluded.benchmark_name, benchmark_valuation_snapshots.benchmark_name),
+            pe1 = COALESCE(excluded.pe1, benchmark_valuation_snapshots.pe1),
+            pe2 = COALESCE(excluded.pe2, benchmark_valuation_snapshots.pe2),
+            pb = COALESCE(excluded.pb, benchmark_valuation_snapshots.pb),
+            dividend_yield1 = COALESCE(excluded.dividend_yield1, benchmark_valuation_snapshots.dividend_yield1),
+            dividend_yield2 = COALESCE(excluded.dividend_yield2, benchmark_valuation_snapshots.dividend_yield2),
+            source = excluded.source,
+            fetched_at = excluded.fetched_at
+        WHERE ? OR benchmark_valuation_snapshots.source = 'csv_import'
+        """,
+        rows,
+    )
     return len(rows)
 
 
@@ -578,7 +572,7 @@ def import_valuation_csv(
     overwrite: bool = False,
 ) -> int:
     """Import historical index valuation rows from CSV into benchmark_valuation_snapshots."""
-    frame = pd.read_csv(csv_path)
+    frame = pd.read_csv(csv_path, dtype=str)
     if frame.empty:
         return 0
 
@@ -591,14 +585,23 @@ def import_valuation_csv(
                 return found
         return None
 
+    code = str(benchmark_code).strip().upper()
+    for key in ("benchmark_code", "指数代码"):
+        code_col = pick(key)
+        if code_col is not None and not _matches_benchmark(frame[code_col], code):
+            raise ValueError(f"CSV 指数代码与目标基准 {code} 不一致")
+
     date_col = pick("valuation_date", "date", "日期")
-    dy2_col = pick("dividend_yield2", "dividend_yield", "股息率2", "股息率", "dy")
+    dy2_col = pick("dividend_yield2", "股息率2", "dividend_yield", "股息率", "dy")
     if date_col is None or dy2_col is None:
         raise ValueError("CSV 必须包含日期列（date/日期/valuation_date）和股息率列（dividend_yield/股息率/dy）")
 
-    dy1_col = pick("dividend_yield1", "股息率1") or dy2_col
+    # Explicit D/P2 data cannot supply D/P1. Keep generic single-yield imports compatible.
+    dy1_col = pick("dividend_yield1", "股息率1")
+    if not pick("dividend_yield2", "股息率2"):
+        dy1_col = dy1_col or dy2_col
     pe2_col = pick("pe2", "pe", "pe_ttm", "市盈率2", "市盈率")
-    pe1_col = pick("pe1", "市盈率1") or pe2_col
+    pe1_col = pick("pe1", "市盈率1") or pick("pe", "pe_ttm", "市盈率")
     pb_col = pick("pb", "市净率")
 
     def parse_dy(value):
@@ -607,7 +610,6 @@ def import_valuation_csv(
             return None
         return num * 100.0 if decimal_yield else num
 
-    code = str(benchmark_code).strip().upper()
     meta = get_benchmark_meta(code)
     resolved_name = benchmark_name or (meta.benchmark_name if meta else None)
     data = pd.DataFrame(
@@ -617,7 +619,7 @@ def import_valuation_csv(
             "市盈率1": frame[pe1_col].map(_as_number) if pe1_col else None,
             "市盈率2": frame[pe2_col].map(_as_number) if pe2_col else None,
             "pb": frame[pb_col].map(_as_number) if pb_col else None,
-            "股息率1": frame[dy1_col].map(parse_dy),
+            "股息率1": frame[dy1_col].map(parse_dy) if dy1_col else None,
             "股息率2": frame[dy2_col].map(parse_dy),
         }
     )

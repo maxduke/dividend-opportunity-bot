@@ -38,9 +38,9 @@ from .data_fetcher import (
 from .database import db_execute, delete_opportunity_rule, is_whitelisted, rule_is_current
 from .user_tasks import task_manager
 from .opportunity import (
-    OpportunitySnapshot, evaluate_opportunity, format_opportunity_chunks,
+    OpportunitySnapshot, evaluate_opportunity, format_drawdown_targets, format_opportunity_chunks,
     record_rule_evaluation, save_opportunity_snapshot, snapshot_dca_action,
-    snapshot_key_drivers, snapshot_one_line_summary, snapshot_risk_warning,
+    snapshot_key_drivers, snapshot_one_line_summary, snapshot_risk_warning, format_yield_summary,
 )
 from .presets import resolve_pricing_asset_code
 
@@ -149,7 +149,9 @@ def summary(snapshot):
         f'{drivers_line}'
         f'{risk_line}'
         f'{delta_line}'
+        f'{format_yield_summary(snapshot)}'
         f'{position_line}'
+        f'{format_drawdown_targets(snapshot)}'
         f'{score_breakdown_line}'
         f'{crowding_line}'
         f'模式：{label(SCORING_MODE_LABELS, snapshot.scoring_mode)}\n'

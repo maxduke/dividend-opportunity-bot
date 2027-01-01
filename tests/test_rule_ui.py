@@ -818,3 +818,78 @@ def test_briefing_does_not_rebaseline_when_intraday_monitor_enabled(rules_db, mo
     send.assert_not_awaited()
     row = rule_ui.owned_rule(9, 1)
     assert (row['last_monitor_model'], row['last_monitor_feature_version'], row['last_monitor_score']) == ('v2', None, 50)
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_drawdown_briefing_delivery_and_rearming(rules_db, monkeypatch, mode):
+    rules_db.execute("UPDATE opportunity_rules SET is_active=0 WHERE id<>1")
+    rules_db.execute("UPDATE opportunity_rules SET last_monitor_score=30, min_score=65 WHERE id=1")
+    rules_db.execute("UPDATE whitelist SET daily_briefing_enabled=? WHERE user_id=9", (mode,))
+    rules_db.commit()
+    monkeypatch.setattr(jobs, "ENABLE_INTRADAY_MONITOR", False)
+    monkeypatch.setattr(jobs, "is_trading_day", lambda now: True)
+    monkeypatch.setattr(jobs, "calendar_covers", lambda day: True)
+    monkeypatch.setattr(jobs, "_fetch_all_realtime_quotes", AsyncMock(return_value=({}, True)))
+    monkeypatch.setattr(jobs, "_load_opportunity_history", AsyncMock(return_value={}))
+    send = AsyncMock()
+    ctx = SimpleNamespace(bot_data={}, bot=SimpleNamespace(send_message=send))
+
+    def tick(day, dd, hour=14, live=True):
+        now = datetime.fromisoformat(f"2026-09-{day:02d}T{hour}:50:00+08:00")
+        monkeypatch.setattr(jobs, "datetime", SimpleNamespace(now=lambda tz: now))
+        snap = snapshot(score=50)
+        snap.snapshot_at = now.isoformat()
+        snap.technical_price_date = now.date().isoformat()
+        snap.level, snap.scoring_mode = "WATCH", "ABSOLUTE_FALLBACK"
+        snap.high_52w, snap.drawdown_52w = 1.5, dd
+        snap.data_quality = "INSUFFICIENT_VALUATION_HISTORY"
+        if live:
+            snap.technical_price_basis = "qfq_realtime"
+        monkeypatch.setattr(jobs, "evaluate_opportunity", AsyncMock(return_value=snap))
+        send.reset_mock()
+        asyncio.run(jobs.daily_briefing_job(ctx))
+        row = rule_ui.owned_rule(9, 1)
+        assert row["last_monitor_score"] == 30 and row["last_alert_at"] is None
+        return row["last_drawdown_tier"], send.await_args.kwargs["text"] if send.await_count else ""
+
+    tier, text = tick(7, .05)
+    assert tier == 5 and "触及 5% 回撤观察档" in text and "下档 8%" in text
+    assert tick(8, .15, live=False)[0] == 5
+    with monkeypatch.context() as scoped:
+        scoped.setattr(jobs, "split_message", lambda text: [text, "第二段"])
+        send.side_effect = [None, RuntimeError("delivery failed")]
+        assert tick(9, .12, hour=10)[0] == 5
+        send.side_effect = None
+    tier, text = tick(9, .12)
+    assert tier == 12 and "触及 12%" in text and "触及 8%" not in text
+    for day, dd, expected in [(10, .04, 12), (11, .125, 12), (14, .02, 0)]:
+        tier, text = tick(day, dd)
+        assert tier == expected and "触及" not in text
+        assert bool(text) == (mode == 1)
+        if text:
+            assert ("下档 15%" if expected else "下档 5%") in text
+    assert tick(15, .05)[0] == 5
+
+    async def edit_during_delivery(**kwargs):
+        rules_db.execute("UPDATE opportunity_rules SET revision=revision+1 WHERE id=1")
+        rules_db.commit()
+
+    send.side_effect = edit_during_delivery
+    assert tick(16, .08)[0] == 5
+
+
+def test_summary_identifies_dividend_source_and_preserves_missing_spread():
+    from src.opportunity import format_metric_lines, format_opportunity_detail
+
+    snap = snapshot()
+    snap.valuation_source = 'etf_holdings'
+    snap.dividend_yield_used = 4.73
+    assert '股息率 4.73%' in rule_ui.summary(snap)
+    assert '股债利差' not in rule_ui.summary(snap)
+    for text in [rule_ui.summary(snap), format_opportunity_detail(snap), " ".join(format_metric_lines(snap))]:
+        assert 'ETF 持仓估算' in text
+    snap.valuation_source = 'csindex'
+    snap.pb = 0.93
+    snap.dividend_bond_spread = 3.1659
+    assert '股债利差 +3.17 个百分点' in rule_ui.summary(snap)
+    assert 'PB 可含 ETF 持仓估算' in rule_ui.summary(snap)

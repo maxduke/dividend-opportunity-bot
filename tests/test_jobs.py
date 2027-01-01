@@ -681,6 +681,7 @@ def test_daily_briefing_fetches_deduplicated_pricing_proxy_codes(monkeypatch, mo
     assert all(q is not None for _, q in eval_calls)
     briefing_text = send_msg.await_args.kwargs["text"]
     assert "[代理 515450]" in briefing_text
+    assert "参考价不代表申购净值" in briefing_text
 
 
 def test_daily_briefing_orders_priority_overview_and_shows_dca_and_risk(monkeypatch, mock_calendar_preload):
@@ -962,7 +963,7 @@ def test_smart_briefing_suppresses_initial_model_transition_and_flags_unavailabl
     assert "515450 候选模型回撤数据不可用" in reasons[0]
 
 
-def test_daily_briefing_includes_key_drivers_and_position_refs(monkeypatch, mock_calendar_preload):
+def test_daily_briefing_includes_yield_and_drawdown_distance(monkeypatch, mock_calendar_preload):
     from src import jobs
     from src.opportunity import OpportunitySnapshot
 
@@ -984,7 +985,8 @@ def test_daily_briefing_includes_key_drivers_and_position_refs(monkeypatch, mock
 
     snap = OpportunitySnapshot(
         1, "515180", "易方达中证红利ETF", "000922", "中证红利", now.isoformat(),
-        dividend_yield_used=4.77, cn10y=1.52, pb=None,
+        dividend_yield_used=4.77, cn10y=1.52, pb=None, dividend_bond_spread=3.25,
+        high_52w=1.5, drawdown_52w=0.02,
         valuation_score=31, long_term_score=7, tactical_score=4, crowding_score=5,
         total_score=47, level="WATCH", scoring_model="v2", scoring_mode="ABSOLUTE_FALLBACK",
         data_quality="INSUFFICIENT_VALUATION_HISTORY", technical_price_basis="qfq_realtime",
@@ -1006,5 +1008,6 @@ def test_daily_briefing_includes_key_drivers_and_position_refs(monkeypatch, mock
 
     text = send_msg.await_args.kwargs["text"]
     assert "重点：看点：估值偏优(31/45)" in text
-    assert "52周位置 80%" in text
-    assert "参考价 MA200 1.358 / -5% 1.290" in text
+    assert "股息率 4.77% · 股债利差 +3.25 个百分点" in text
+    assert "252日回撤 2.00% · 下档 5% ≈ 1.425（再跌 3.06%）" in text
+    assert "PB 缺失" in text and "参考价 MA200" not in text
